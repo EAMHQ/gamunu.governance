@@ -13,5 +13,6 @@ public class GovernanceContracts {
             boolean streaming,
             Map<String,String> attributes
     ){}
-    
+
+    public interface PolicyEvaluator{}
 }
