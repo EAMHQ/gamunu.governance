@@ -1,8 +1,9 @@
 package com.gamunu.governance.proxy.spi;
 
 import java.util.Map;
+import java.util.Objects;
 
-public class GovernanceContracts {
+public final class GovernanceContracts {
     private GovernanceContracts(){}
 
     public record GovernanceContext(
@@ -14,5 +15,12 @@ public class GovernanceContracts {
             Map<String,String> attributes
     ){}
 
-    public interface PolicyEvaluator{}
+    public sealed interface PolicyDecision permits PolicyDecision.Allow, PolicyDecision.Deny{
+        record Allow(String appliedPolicyVersion, boolean reductStream) implements PolicyDecision{}
+        record Deny(int httpStatus,String errorCode, String userSafeMassage) implements PolicyDecision{}
+    }
+
+    public interface PolicyEvaluator{
+        PolicyDecision evaluatePreFlight(GovernanceContext context, Map<String, Object> requestPayload);
+    }
 }
