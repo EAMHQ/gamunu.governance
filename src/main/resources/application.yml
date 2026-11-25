@@ -31,3 +31,14 @@ management:
     health:
       probes:
         enabled: true # Exposes /actuator/health/liveness and /readiness for Kubernetes
+
+gamunu:
+  deployment-mode: ${GAMUNU_DEPLOYMENT_MODE:GATEWAY}
+  setup:
+    guided-mode: ${GAMUNU_SETUP_GUIDED_MODE:true}
+  upstream:
+    base-url: ${GAMUNU_UPSTREAM_BASE_URL:https://api.openai.com}
+    fallback-base-url: ${GAMUNU_UPSTREAM_FALLBACK_URL:}
+    default-api-key: ${GAMUNU_UPSTREAM_API_KEY:}
+    connect-timeout-ms: 3000
+    read-timeout-ms: 60000
