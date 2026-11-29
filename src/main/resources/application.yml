@@ -1,6 +1,10 @@
 server:
   port: 8080
-  shutdown: graceful # Finishes active chatbot streams before pod termination
+  shutdown: graceful
+  forward-headers-strategy: framework # Trusts X-Forwarded-For from Kubernetes Ingress / ALB
+  tomcat:
+    max-swallow-size: 10MB
+    max-http-form-post-size: 10MB # Finishes active chatbot streams before pod termination
 
 spring:
   application:
@@ -42,3 +46,24 @@ gamunu:
     default-api-key: ${GAMUNU_UPSTREAM_API_KEY:}
     connect-timeout-ms: 3000
     read-timeout-ms: 60000
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: gamunu-postgres
+    environment:
+      POSTGRES_DB: gamunu
+      POSTGRES_USER: gamunu
+      POSTGRES_PASSWORD: gamunu_dev
+    ports:
+      - "5432:5432"
+    volumes:
+      - gamunu_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gamunu"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  gamunu_pgdata:

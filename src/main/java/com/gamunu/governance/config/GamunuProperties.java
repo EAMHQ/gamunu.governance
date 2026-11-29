@@ -8,16 +8,17 @@ public record GamunuProperties(
         SetupConfig setup,
         UpstreamConfig upstream
 ) {
-    public enum DeploymentMode{GATEWAY,SIDECAR}
-    public record SetupConfig(boolean guidedMode){}
+    public enum DeploymentMode { GATEWAY, SIDECAR }
+
+    public record SetupConfig(
+            boolean guidedMode
+    ) {}
+
     public record UpstreamConfig(
             String baseUrl,
             String fallbackBaseUrl,
             String defaultApiKey,
             int connectTimeoutMs,
             int readTimeoutMs
-    ){}
-
-
-
+    ) {}
 }
