@@ -16,7 +16,7 @@ public final class GovernanceContracts {
 
     public sealed interface PolicyDecision permits PolicyDecision.Allow, PolicyDecision.Deny{
         record Allow(String appliedPolicyVersion, boolean reductStream) implements PolicyDecision{}
-        record Deny(int httpStatus,String errorCode, String userSafeMassage) implements PolicyDecision{}
+        record Deny(int httpStatus,String errorCode, String userSafeMessage) implements PolicyDecision{}
     }
 
     public interface PolicyEvaluator{

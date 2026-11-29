@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: gamunu-postgres
+    environment:
+      POSTGRES_DB: gamunu
+      POSTGRES_USER: gamunu
+      POSTGRES_PASSWORD: gamunu_dev
+    ports:
+      - "5432:5432"
+    volumes:
+      - gamunu_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gamunu"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  gamunu_pgdata:
