@@ -34,9 +34,10 @@ public class AsyncGovernanceEventSink implements GovernanceEventSink {
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final LongAdder droppedEvents = new LongAdder();
 
-    public AsyncGovernanceEventSink(@Qualifier("fallbackEventSink") GovernanceEventSink delegate) {
+    public AsyncGovernanceEventSink(@Qualifier("durableAuditSink") GovernanceEventSink delegate) {
         this.delegate = delegate;
     }
+
 
     @PostConstruct
     void startWorker() {
