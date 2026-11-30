@@ -225,7 +225,7 @@ The audit sink updates matching AI asset aggregate telemetry and records a live 
 | `/api/v1/dev/token` | `DevTokenController` | Local guided-mode token minting; controller is conditional on guided mode. |
 | `/actuator/**` | Spring Boot Actuator | Health and management endpoints as configured in `application.yml`. |
 
-`SecurityConfig` permits `/swagger-ui/**`, `/v3/api-docs/**`, and `/actuator/health/**` without authentication, and requires authentication for other requests. `/api/v1/dev/**` is permitted only when guided mode is enabled with the `dev` profile and the server binds to loopback. `application.yml` disables guided mode by default; `application-dev.yml` is for local development only. Approval decisions, chatbot controls, asset lifecycle changes, and alert acknowledgement require reviewer/admin authority; telemetry ingestion requires a trusted telemetry-ingestor authority.
+`SecurityConfig` permits `/swagger-ui/**`, `/v3/api-docs/**`, and `/actuator/health/**` without authentication, and requires authentication for other requests. `/api/v1/dev/**` is permitted only when guided mode is enabled with the `dev` profile and the server binds to loopback. The current `application.yml` property default is guided mode on, so production deployments must explicitly set it to `false` and configure OIDC. `application-dev.yml` is for loopback-only local development. Approval decisions, chatbot controls, asset lifecycle changes, and alert acknowledgement require reviewer/admin authority; telemetry ingestion requires a trusted telemetry-ingestor authority.
 
 ## 6. Database map and migration order
 
@@ -331,7 +331,7 @@ The data-access code uses parameterized SQL with `JdbcTemplate`; there are no en
 | `Dockerfile` | Builds the app and SBOM in a Java 21 builder stage, then copies them into a non-root Java 21 runtime image. |
 | `deploy/kubernetes/gamunu-gateway.yaml` | Reference Kubernetes Secret, Deployment, and Service; requires production review and secret/config corrections before use. |
 | `scripts/build-and-sign.sh` | Builds an image, extracts its SBOM, and prints Cosign signing/attestation commands. |
-| `docs/developer-setup.md` | Local development, configuration, deployment, route, and troubleshooting instructions. |
+| `docs/external/developer-setup.md` | Local development, configuration, deployment, route, and troubleshooting instructions. |
 | `AGENT.md` | Engineering/shipping blueprint and stated architecture invariants; consult implementation when distinguishing stated intent from runtime wiring. |
 | `HELP.md` | Brief local authentication and MCP configuration notes. |
 | `.github/workflows/ci-cd.yml` | GitHub Actions validation and pull-request auto-merge workflow. |
