@@ -1,6 +1,10 @@
 package com.gamunu.governance.resilience;
 
+import com.gamunu.governance.identity.HardTenantAndAbacGuard;
+import com.gamunu.governance.identity.VerifiedCallerIdentity;
+import com.gamunu.governance.identity.VerifiedCallerIdentity.CallerClaims;
 import com.gamunu.governance.proxy.spi.GovernanceContracts.*;
+import com.gamunu.governance.redaction.InboundPromptSanitizer;
 import com.gamunu.governance.resilience.TenantPolicyCache.*;
 import io.github.resilience4j.bulkhead.Bulkhead;
 import io.github.resilience4j.bulkhead.BulkheadConfig;
@@ -22,13 +26,23 @@ public class SelfHealingPolicyEngine implements PolicyEvaluator {
     private static final Logger log = LoggerFactory.getLogger(SelfHealingPolicyEngine.class);
 
     private final TenantPolicyCache policyCache;
+    private final VerifiedCallerIdentity callerIdentity;
+    private final HardTenantAndAbacGuard abacGuard;
+    private final InboundPromptSanitizer promptSanitizer;
     private final CircuitBreaker upstreamBreaker;
     private final Bulkhead concurrencyBulkhead;
 
-    public SelfHealingPolicyEngine(TenantPolicyCache policyCache) {
+    public SelfHealingPolicyEngine(
+            TenantPolicyCache policyCache,
+            VerifiedCallerIdentity callerIdentity,
+            HardTenantAndAbacGuard abacGuard,
+            InboundPromptSanitizer promptSanitizer
+    ) {
         this.policyCache = policyCache;
+        this.callerIdentity = callerIdentity;
+        this.abacGuard = abacGuard;
+        this.promptSanitizer = promptSanitizer;
 
-        // Trips OPEN if >= 50% of last 20 upstream LLM calls fail; auto-recovers after 15s
         this.upstreamBreaker = CircuitBreaker.of("llm-upstream", CircuitBreakerConfig.custom()
                 .failureRateThreshold(50.0f)
                 .slidingWindowSize(20)
@@ -37,7 +51,6 @@ public class SelfHealingPolicyEngine implements PolicyEvaluator {
                 .permittedNumberOfCallsInHalfOpenState(3)
                 .build());
 
-        // Protects JVM heap by capping concurrent heavy requests at 2,000 per pod
         this.concurrencyBulkhead = Bulkhead.of("gateway-bulkhead", BulkheadConfig.custom()
                 .maxConcurrentCalls(2_000)
                 .maxWaitDuration(Duration.ofMillis(25))
@@ -50,9 +63,20 @@ public class SelfHealingPolicyEngine implements PolicyEvaluator {
             return new PolicyDecision.Deny(400, "missing_model", "Request must specify a valid 'model' field.");
         }
 
-        Optional<CompiledPolicy> policyOpt = policyCache.resolvePolicy(ctx.tenantId(), ctx.requestedModel());
+        // 1. Resolve cryptographically verified JWT claims
+        Optional<CallerClaims> callerOpt = callerIdentity.currentCaller(
+                ctx.tenantId(), ctx.attributes().getOrDefault("clientSurface", "UNKNOWN")
+        );
+        if (callerOpt.isEmpty()) {
+            return new PolicyDecision.Deny(401, "unauthenticated_caller",
+                    "Valid corporate OIDC Bearer token is required.");
+        }
+
+        CallerClaims caller = callerOpt.get();
+        Optional<TenantProfile> tenantOpt = policyCache.resolveTenant(caller.tenantId());
+        Optional<CompiledPolicy> policyOpt = policyCache.resolvePolicy(caller.tenantId(), ctx.requestedModel());
         FailureMode effectiveFailureMode = policyOpt.map(CompiledPolicy::failureMode)
-                .orElse(FailureMode.FAIL_CLOSED); // Unknown tenants default to FAIL_CLOSED
+                .orElse(FailureMode.FAIL_CLOSED);
 
         try {
             if (!concurrencyBulkhead.tryAcquirePermission()) {
@@ -61,30 +85,41 @@ public class SelfHealingPolicyEngine implements PolicyEvaluator {
             }
 
             try {
-                // 1. Unknown or inactive tenant check
-                if (policyOpt.isEmpty()) {
+                if (tenantOpt.isEmpty() || policyOpt.isEmpty()) {
                     return new PolicyDecision.Deny(403, "unregistered_tenant",
-                            "Tenant '" + ctx.tenantId() + "' is not active or has no bound governance policy.");
+                            "Tenant '" + caller.tenantId() + "' is not active or has no bound governance policy.");
                 }
 
+                TenantProfile tenant = tenantOpt.get();
                 CompiledPolicy policy = policyOpt.get();
 
-                // 2. Remote Chatbot Control (Kill-Switch & Live Rerouting)
+                // 2. Hard Tenant Boundary (Blocks Personal Accounts) + In-Memory Claims ABAC
+                Optional<PolicyDecision.Deny> identityViolation =
+                        abacGuard.evaluateIdentityAndAbac(caller, tenant, policy);
+                if (identityViolation.isPresent()) {
+                    return identityViolation.get();
+                }
+
+                // 3. Remote Chatbot Control (Kill-Switch & Live Rerouting)
                 if (policy.chatbotState() == ChatbotState.KILLED) {
                     return new PolicyDecision.Deny(423, "chatbot_suspended_by_admin",
                             "This AI assistant has been temporarily paused by your Governance Administrator.");
                 }
 
                 if (policy.chatbotState() == ChatbotState.REROUTE && policy.rerouteModel() != null) {
-                    log.info("Remote chatbot control rerouted traceId={} from {} -> {}",
-                            ctx.traceId(), ctx.requestedModel(), policy.rerouteModel());
                     payload.put("model", policy.rerouteModel());
                 }
 
-                // 3. Check upstream LLM Circuit Breaker state before wasting sockets
+                // 4. Circuit Breaker Check
                 if (!upstreamBreaker.tryAcquirePermission()) {
                     return new PolicyDecision.Deny(503, "upstream_circuit_open",
                             "Upstream AI provider is currently degraded. Gamunu circuit breaker is protecting your app; retry in 15s.");
+                }
+
+                // 5. Inbound DLP & PII Scrubbing before external LLM egress
+                Optional<PolicyDecision.Deny> dlpViolation = promptSanitizer.sanitizeInboundMessages(ctx, payload, policy.redactPii());
+                if (dlpViolation.isPresent()) {
+                    return dlpViolation.get();
                 }
 
                 return new PolicyDecision.Allow(

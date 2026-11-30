@@ -12,9 +12,12 @@ import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
 
 @Service
 @EnableScheduling
@@ -24,6 +27,17 @@ public class TenantPolicyCache {
 
     public enum FailureMode { FAIL_OPEN, FAIL_CLOSED }
     public enum ChatbotState { ACTIVE, THROTTLED, REROUTE, KILLED }
+    public enum ClearanceLevel { PUBLIC, INTERNAL, CONFIDENTIAL, RESTRICTED }
+
+    public record TenantProfile(
+            String tenantId,
+            String displayName,
+            String allowedEmailDomain,
+            String mspParentId,
+            boolean blockConsumerAccounts,
+            Set<String> allowedDepartments,
+            String psaWebhookUrl
+    ) {}
 
     public record CompiledPolicy(
             String policyId,
@@ -35,6 +49,8 @@ public class TenantPolicyCache {
             String rerouteModel,
             int maxRpmPerUser,
             boolean redactPii,
+            ClearanceLevel requiredClearance,
+            boolean allowAutonomousAgents,
             int version
     ) {}
 
@@ -42,10 +58,14 @@ public class TenantPolicyCache {
     private final AtomicBoolean dbReachable = new AtomicBoolean(true);
     private volatile Instant lastSuccessfulSync = Instant.EPOCH;
 
-    // Hot Data-Plane cache: zero DB round-trips during user requests
+    private final Cache<String, TenantProfile> tenantCache = Caffeine.newBuilder()
+            .maximumSize(10_000)
+            .expireAfterWrite(Duration.ofHours(24))
+            .build();
+
     private final Cache<String, List<CompiledPolicy>> policyCache = Caffeine.newBuilder()
             .maximumSize(10_000)
-            .expireAfterWrite(Duration.ofHours(24)) // Long TTL so outages never wipe RAM!
+            .expireAfterWrite(Duration.ofHours(24))
             .build();
 
     public TenantPolicyCache(JdbcTemplate jdbcTemplate) {
@@ -53,13 +73,35 @@ public class TenantPolicyCache {
     }
 
     @PostConstruct
-    @Scheduled(fixedDelay = 5_000) // Refreshes every 5 seconds in background
+    @Scheduled(fixedDelay = 5_000)
     public void refreshAllPolicies() {
         try {
+            List<TenantProfile> tenants = jdbcTemplate.query("""
+                    SELECT tenant_id, display_name, allowed_email_domain, msp_parent_id,
+                           block_consumer_accounts, allowed_departments, psa_webhook_url
+                    FROM tenants
+                    WHERE active = TRUE
+                    """,
+                    (rs, rowNum) -> new TenantProfile(
+                            rs.getString("tenant_id"),
+                            rs.getString("display_name"),
+                            rs.getString("allowed_email_domain").toLowerCase(),
+                            rs.getString("msp_parent_id"),
+                            rs.getBoolean("block_consumer_accounts"),
+                            Arrays.stream(rs.getString("allowed_departments").split(","))
+                                    .map(String::trim)
+                                    .map(String::toUpperCase)
+                                    .collect(Collectors.toSet()),
+                            rs.getString("psa_webhook_url")
+                    )
+            );
+            tenants.forEach(t -> tenantCache.put(t.tenantId(), t));
+
             List<CompiledPolicy> all = jdbcTemplate.query("""
                     SELECT p.policy_id, p.tenant_id, p.policy_name, p.route_pattern,
                            p.failure_mode, p.chatbot_state, p.reroute_model,
-                           p.max_rpm_per_user, p.redact_pii, p.policy_version
+                           p.max_rpm_per_user, p.redact_pii, p.required_clearance,
+                           p.allow_autonomous_agents, p.policy_version
                     FROM governance_policies p
                     JOIN tenants t ON p.tenant_id = t.tenant_id
                     WHERE t.active = TRUE
@@ -74,22 +116,27 @@ public class TenantPolicyCache {
                             rs.getString("reroute_model"),
                             rs.getInt("max_rpm_per_user"),
                             rs.getBoolean("redact_pii"),
+                            ClearanceLevel.valueOf(rs.getString("required_clearance")),
+                            rs.getBoolean("allow_autonomous_agents"),
                             rs.getInt("policy_version")
                     )
             );
 
             all.stream()
-                    .collect(java.util.stream.Collectors.groupingBy(CompiledPolicy::tenantId))
+                    .collect(Collectors.groupingBy(CompiledPolicy::tenantId))
                     .forEach(policyCache::put);
 
             dbReachable.set(true);
             lastSuccessfulSync = Instant.now();
         } catch (Exception ex) {
-            // Self-healing: keep serving last-known-good policies from RAM!
             dbReachable.set(false);
-            log.warn("Control-plane PostgreSQL unreachable ({}). Serving cached policies from RAM (lastSync={}).",
+            log.warn("Control-plane PostgreSQL unreachable ({}). Serving cached tenants/policies from RAM (lastSync={}).",
                     ex.getMessage(), lastSuccessfulSync);
         }
+    }
+
+    public Optional<TenantProfile> resolveTenant(String tenantId) {
+        return Optional.ofNullable(tenantCache.getIfPresent(tenantId));
     }
 
     public Optional<CompiledPolicy> resolvePolicy(String tenantId, String model) {
@@ -97,7 +144,6 @@ public class TenantPolicyCache {
         if (policies == null || policies.isEmpty()) {
             return Optional.empty();
         }
-        // Prefer specific model route pattern over wildcard '*'
         return policies.stream()
                 .filter(p -> matchesPattern(p.routePattern(), model))
                 .min((a, b) -> a.routePattern().equals("*") ? 1 : -1);
