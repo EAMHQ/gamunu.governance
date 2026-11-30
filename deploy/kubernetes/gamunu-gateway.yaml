@@ -1,0 +1,115 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gamunu-governance-secrets
+type: Opaque
+stringData:
+  DB_URL: "jdbc:postgresql://postgres-primary.internal:5432/gamunu"
+  DB_USER: "gamunu_app"
+  DB_PASS: "CHANGE_ME_IN_VAULT"
+  UPSTREAM_API_KEY: "CHANGE_ME_OPENAI_OR_AZURE_KEY"
+  OIDC_ISSUER_URI: "https://login.microsoftonline.com/YOUR_TENANT_ID/v2.0"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gamunu-governance-gateway
+  labels:
+    app: gamunu-governance
+    mode: gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gamunu-governance
+  template:
+    metadata:
+      labels:
+        app: gamunu-governance
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gamunu-gateway
+          image: gamunu/governance-gateway:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: GAMUNU_DEPLOYMENT_MODE
+              value: "GATEWAY"
+            - name: GAMUNU_SETUP_GUIDED_MODE
+              value: "false"
+            - name: SPRING_DATASOURCE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: gamunu-governance-secrets
+                  key: DB_URL
+            - name: SPRING_DATASOURCE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: gamunu-governance-secrets
+                  key: DB_USER
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: gamunu-governance-secrets
+                  key: DB_PASS
+            - name: GAMUNU_UPSTREAM_DEFAULT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: gamunu-governance-secrets
+                  key: UPSTREAM_API_KEY
+            - name: SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUER_URI
+              valueFrom:
+                secretKeyRef:
+                  name: gamunu-governance-secrets
+                  key: OIDC_ISSUER_URI
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp-volume
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "1536Mi"
+      volumes:
+        - name: tmp-volume
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gamunu-governance
+spec:
+  selector:
+    app: gamunu-governance
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
