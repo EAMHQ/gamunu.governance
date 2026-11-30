@@ -35,6 +35,7 @@ public class TenantPolicyCache {
             String allowedEmailDomain,
             String mspParentId,
             boolean blockConsumerAccounts,
+            boolean enforceApprovedModels,
             Set<String> allowedDepartments,
             String psaWebhookUrl
     ) {}
@@ -78,7 +79,8 @@ public class TenantPolicyCache {
         try {
             List<TenantProfile> tenants = jdbcTemplate.query("""
                     SELECT tenant_id, display_name, allowed_email_domain, msp_parent_id,
-                           block_consumer_accounts, allowed_departments, psa_webhook_url
+                           block_consumer_accounts, enforce_approved_models,
+                           allowed_departments, psa_webhook_url
                     FROM tenants
                     WHERE active = TRUE
                     """,
@@ -88,6 +90,7 @@ public class TenantPolicyCache {
                             rs.getString("allowed_email_domain").toLowerCase(),
                             rs.getString("msp_parent_id"),
                             rs.getBoolean("block_consumer_accounts"),
+                            rs.getBoolean("enforce_approved_models"),
                             Arrays.stream(rs.getString("allowed_departments").split(","))
                                     .map(String::trim)
                                     .map(String::toUpperCase)
@@ -96,6 +99,10 @@ public class TenantPolicyCache {
                     )
             );
             tenants.forEach(t -> tenantCache.put(t.tenantId(), t));
+            Set<String> activeTenantIds = tenants.stream()
+                    .map(TenantProfile::tenantId)
+                    .collect(Collectors.toSet());
+            tenantCache.asMap().keySet().removeIf(tenantId -> !activeTenantIds.contains(tenantId));
 
             List<CompiledPolicy> all = jdbcTemplate.query("""
                     SELECT p.policy_id, p.tenant_id, p.policy_name, p.route_pattern,
@@ -122,9 +129,11 @@ public class TenantPolicyCache {
                     )
             );
 
-            all.stream()
-                    .collect(Collectors.groupingBy(CompiledPolicy::tenantId))
-                    .forEach(policyCache::put);
+            var policiesByTenant = all.stream()
+                    .collect(Collectors.groupingBy(CompiledPolicy::tenantId));
+            tenants.forEach(tenant -> policyCache.put(
+                    tenant.tenantId(), policiesByTenant.getOrDefault(tenant.tenantId(), List.of())));
+            policyCache.asMap().keySet().removeIf(tenantId -> !activeTenantIds.contains(tenantId));
 
             dbReachable.set(true);
             lastSuccessfulSync = Instant.now();

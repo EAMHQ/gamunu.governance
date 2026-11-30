@@ -5,6 +5,7 @@ import com.gamunu.governance.proxy.spi.GovernanceContracts.GovernanceEventSink;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -84,6 +85,26 @@ public class HashChainedAuditSink implements GovernanceEventSink {
                     ctx.requestedModel(), upstreamStatus, latencyMs, outcome, riskTags,
                     privacyMode, payloadDigest, tip.lastHash(), entryHash, checkpointSig
             );
+
+            try {
+                String detectedRiskTags = ctx.attributes().getOrDefault("riskTags", "");
+                jdbcTemplate.update("""
+                        UPDATE ai_assets
+                        SET total_requests = total_requests + 1,
+                            pii_incidents = pii_incidents
+                                + CASE WHEN ? <> '' THEN 1 ELSE 0 END,
+                            avg_latency_ms = ((avg_latency_ms * total_requests) + ?)
+                                / (total_requests + 1),
+                            updated_at = NOW()
+                        WHERE tenant_id = ? AND LOWER(model_identifier) = LOWER(?)
+                        """,
+                        detectedRiskTags, latencyMs, tenantId,
+                        ctx.attributes().getOrDefault("effectiveModel", ctx.requestedModel())
+                );
+            } catch (DataAccessException ex) {
+                log.error("Failed to update AI inventory telemetry for tenant={} model={}: {}",
+                        tenantId, ctx.requestedModel(), ex.getMessage());
+            }
 
             tenantChainTips.put(tenantId, new ChainTip(nextSeq, entryHash));
         }

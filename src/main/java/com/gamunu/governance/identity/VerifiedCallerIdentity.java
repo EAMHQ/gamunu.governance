@@ -6,12 +6,24 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Component;
 
+import java.util.Collection;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 
 @Component
 public class VerifiedCallerIdentity {
 
     public enum ClientSurface { BROWSER, DESKTOP, MOBILE, AGENT_MCP, UNKNOWN }
+
+    private static final Set<String> GOVERNANCE_REVIEW_ROLES = Set.of(
+            "GOVERNANCE_ADMIN",
+            "GOVERNANCE_REVIEWER",
+            "ROLE_GOVERNANCE_ADMIN",
+            "ROLE_GOVERNANCE_REVIEWER",
+            "GOVERNANCE:ADMIN",
+            "GOVERNANCE:REVIEW"
+    );
 
     public record CallerClaims(
             String subject,
@@ -47,6 +59,36 @@ public class VerifiedCallerIdentity {
         return Optional.of(new CallerClaims(
                 subject, email.toLowerCase(), tenantId, idpTid, department, clearance, surface, mspOrgId
         ));
+    }
+
+    public boolean hasGovernanceReviewAuthority() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !(auth.getPrincipal() instanceof Jwt jwt)) {
+            return false;
+        }
+
+        if (auth.getAuthorities().stream()
+                .map(authority -> authority.getAuthority().toUpperCase(Locale.ROOT))
+                .anyMatch(this::isGovernanceReviewRole)) {
+            return true;
+        }
+
+        Object rolesClaim = jwt.getClaims().get("roles");
+        if (rolesClaim instanceof Collection<?> roles) {
+            return roles.stream().anyMatch(this::isGovernanceReviewRole);
+        }
+
+        return isGovernanceReviewRole(jwt.getClaims().get("role"));
+    }
+
+    private boolean isGovernanceReviewRole(Object role) {
+        if (!(role instanceof String value)) {
+            return false;
+        }
+        String normalized = value.trim().toUpperCase(Locale.ROOT);
+        return GOVERNANCE_REVIEW_ROLES.contains(normalized)
+                || normalized.equals("SCOPE_GOVERNANCE:ADMIN")
+                || normalized.equals("SCOPE_GOVERNANCE:REVIEW");
     }
 
     private ClearanceLevel parseClearance(String raw) {

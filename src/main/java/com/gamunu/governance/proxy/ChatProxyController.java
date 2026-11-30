@@ -23,6 +23,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -79,7 +80,7 @@ public class ChatProxyController {
                 envelope.getUser() != null ? envelope.getUser() : "anonymous",
                 envelope.getModel(),
                 envelope.isStreaming(),
-                Map.of("clientIp", servletRequest.getRemoteAddr())
+                new HashMap<>(Map.of("clientIp", servletRequest.getRemoteAddr()))
         );
 
         // 1. Pre-Flight Governance Check (Evaluated in RAM in < 1ms)
@@ -90,38 +91,68 @@ public class ChatProxyController {
             return;
         }
 
-        // 2. Build Upstream LLM Request
-        String upstreamUrl = props.upstream().baseUrl().replaceAll("/+$", "") + "/v1/chat/completions";
-        String outboundAuth = resolveUpstreamAuth(authHeader);
-        String serializedBody = objectMapper.writeValueAsString(unifiedPayload);
-
-        HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
-                .uri(URI.create(upstreamUrl))
-                .timeout(Duration.ofMillis(props.upstream().readTimeoutMs()))
-                .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
-                .header("X-Gamunu-Trace-Id", traceId)
-                .POST(HttpRequest.BodyPublishers.ofString(serializedBody, StandardCharsets.UTF_8));
-
-        if (outboundAuth != null && !outboundAuth.isBlank()) {
-            reqBuilder.header(HttpHeaders.AUTHORIZATION, outboundAuth);
+        Object effectiveModel = unifiedPayload.get("model");
+        if (effectiveModel instanceof String model) {
+            ctx.attributes().put("effectiveModel", model);
         }
 
-        // 3. Execute & Govern Response
+        // 2. Build Upstream LLM Request
+        HttpRequest upstreamRequest;
         try {
+            String upstreamUrl = props.upstream().baseUrl().replaceAll("/+$", "") + "/v1/chat/completions";
+            String outboundAuth = resolveUpstreamAuth(authHeader);
+            String serializedBody = objectMapper.writeValueAsString(unifiedPayload);
+
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+                    .uri(URI.create(upstreamUrl))
+                    .timeout(Duration.ofMillis(props.upstream().readTimeoutMs()))
+                    .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                    .header("X-Gamunu-Trace-Id", traceId)
+                    .POST(HttpRequest.BodyPublishers.ofString(serializedBody, StandardCharsets.UTF_8));
+
+            if (outboundAuth != null && !outboundAuth.isBlank()) {
+                reqBuilder.header(HttpHeaders.AUTHORIZATION, outboundAuth);
+            }
+            upstreamRequest = reqBuilder.build();
+        } catch (Exception ex) {
+            log.error("Failed to prepare upstream request for traceId={}: {}", traceId, ex.getMessage());
+            handleChatbotIssueGracefully(envelope.isStreaming(), servletResponse, traceId,
+                    "The upstream request could not be prepared. Gamunu Governance isolated the fault (Trace: " + traceId + ").");
+            eventSink.recordCompletion(ctx, 502, elapsedMs(startNanos), "UPSTREAM_REQUEST_PREPARATION_FAILED");
+            return;
+        }
+
+        if (!policyEvaluator.tryAcquireUpstreamPermission()) {
+            writeJsonError(servletResponse, 503, "upstream_capacity_or_circuit_open",
+                    "The gateway is at capacity or the upstream provider is temporarily degraded.", traceId);
+            eventSink.recordCompletion(ctx, 503, elapsedMs(startNanos), "UPSTREAM_CAPACITY_OR_CIRCUIT_OPEN");
+            return;
+        }
+
+        long upstreamStartNanos = System.nanoTime();
+        boolean upstreamSuccessful = false;
+        try {
+            // 3. Execute & Govern Response
             if (envelope.isStreaming()) {
-                handleStreamingProxy(reqBuilder.build(), ctx, servletResponse, startNanos);
+                upstreamSuccessful = handleStreamingProxy(upstreamRequest, ctx, servletResponse, startNanos);
             } else {
-                handleStandardProxy(reqBuilder.build(), ctx, servletResponse, startNanos);
+                upstreamSuccessful = handleStandardProxy(upstreamRequest, ctx, servletResponse, startNanos);
             }
         } catch (Exception ex) {
             log.error("Upstream LLM failure for traceId={}: {}", traceId, ex.getMessage());
             handleChatbotIssueGracefully(envelope.isStreaming(), servletResponse, traceId,
                     "The AI provider is temporarily unreachable. Gamunu Governance isolated the fault (Trace: " + traceId + ").");
             eventSink.recordCompletion(ctx, 502, elapsedMs(startNanos), "UPSTREAM_EXCEPTION");
+        } finally {
+            try {
+                policyEvaluator.recordUpstreamResult(upstreamSuccessful, System.nanoTime() - upstreamStartNanos);
+            } finally {
+                policyEvaluator.releaseUpstreamPermission();
+            }
         }
     }
 
-    private void handleStreamingProxy(
+    private boolean handleStreamingProxy(
             HttpRequest upstreamReq,
             GovernanceContext ctx,
             HttpServletResponse servletResponse,
@@ -138,7 +169,7 @@ public class ChatProxyController {
             handleChatbotIssueGracefully(true, servletResponse, ctx.traceId(),
                     "AI Provider reported an issue (HTTP " + status + "). Please retry shortly.");
             eventSink.recordCompletion(ctx, status, elapsedMs(startNanos), "UPSTREAM_HTTP_" + status);
-            return;
+            return status < 500;
         }
 
         servletResponse.setStatus(HttpServletResponse.SC_OK);
@@ -179,20 +210,21 @@ public class ChatProxyController {
             // Try-with-resources closes upstreamStream immediately, stopping LLM token billing!
             log.info("Client disconnected mid-stream; aborted upstream LLM generation for traceId={}", ctx.traceId());
             eventSink.recordCompletion(ctx, status, elapsedMs(startNanos), "CLIENT_DISCONNECTED");
-            return;
+            return status < 500;
         } catch (IOException upstreamDropped) {
             // Upstream LLM provider cut the stream unexpectedly mid-response
             log.warn("Upstream stream dropped mid-response for traceId={}: {}", ctx.traceId(), upstreamDropped.getMessage());
             injectMidStreamAlert(out, ctx.traceId(),
                     "Connection to the AI provider was interrupted mid-response. Please retry.");
             eventSink.recordCompletion(ctx, 502, elapsedMs(startNanos), "UPSTREAM_STREAM_DROPPED");
-            return;
+            return false;
         }
 
         eventSink.recordCompletion(ctx, status, elapsedMs(startNanos), "STREAM_SUCCESS");
+        return true;
     }
 
-    private void handleStandardProxy(
+    private boolean handleStandardProxy(
             HttpRequest upstreamReq,
             GovernanceContext ctx,
             HttpServletResponse servletResponse,
@@ -205,7 +237,7 @@ public class ChatProxyController {
             handleChatbotIssueGracefully(false, servletResponse, ctx.traceId(),
                     "AI Provider returned HTTP " + status + ". Logged under Trace ID: " + ctx.traceId());
             eventSink.recordCompletion(ctx, status, elapsedMs(startNanos), "UPSTREAM_HTTP_" + status);
-            return;
+            return status < 500;
         }
 
         String governedBody = streamInterceptor.onChunk(ctx, upstreamResp.body());
@@ -214,6 +246,7 @@ public class ChatProxyController {
         servletResponse.getOutputStream().write(governedBody.getBytes(StandardCharsets.UTF_8));
         servletResponse.getOutputStream().flush();
         eventSink.recordCompletion(ctx, status, elapsedMs(startNanos), "SUCCESS");
+        return true;
     }
 
     /**
