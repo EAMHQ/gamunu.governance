@@ -67,7 +67,7 @@ public class RegulatoryComplianceMapperService {
                 "SELECT COUNT(*) FROM drift_and_bias_alerts WHERE tenant_id = ? AND acknowledged = FALSE",
                 Integer.class, tenantId);
 
-        VerificationReport chainReport = auditVerifier.verifyTenantChain(tenantId);
+        VerificationReport chainReport = auditVerifier.verifyTenantChainForReport(tenantId);
         List<RegisteredAsset> assets = inventoryService.listTenantAssets(tenantId);
         long shadowModels = assets.stream()
                 .filter(a -> a.lifecycleStage() == LifecycleStage.SHADOW_UNAPPROVED)

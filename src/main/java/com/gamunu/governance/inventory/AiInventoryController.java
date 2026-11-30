@@ -34,14 +34,14 @@ public class AiInventoryController {
 
     @GetMapping("/assets")
     public ResponseEntity<List<RegisteredAsset>> getTenantInventory() {
-        Optional<CallerClaims> caller = callerIdentity.currentCaller(null, "BROWSER");
+        Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
         if (caller.isEmpty()) return ResponseEntity.status(401).build();
         return ResponseEntity.ok(inventoryService.listTenantAssets(caller.get().tenantId()));
     }
 
     @GetMapping("/factsheets/{modelIdentifier}")
     public ResponseEntity<?> getModelFactsheet(@PathVariable String modelIdentifier) {
-        Optional<CallerClaims> caller = callerIdentity.currentCaller(null, "BROWSER");
+        Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
         if (caller.isEmpty()) return ResponseEntity.status(401).build();
 
         return inventoryService.generateAutomatedFactsheet(caller.get().tenantId(), modelIdentifier)
@@ -61,7 +61,7 @@ public class AiInventoryController {
             @PathVariable String modelIdentifier,
             @RequestBody LifecycleUpdateRequest req
     ) {
-        Optional<CallerClaims> caller = callerIdentity.currentCaller(null, "BROWSER");
+        Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
         if (caller.isEmpty()) return ResponseEntity.status(401).build();
         if (!callerIdentity.hasGovernanceReviewAuthority()) {
             return ResponseEntity.status(403).body(Map.of("error", "Governance reviewer authority is required"));

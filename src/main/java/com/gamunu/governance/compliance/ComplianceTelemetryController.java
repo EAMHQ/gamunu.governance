@@ -30,7 +30,7 @@ public class ComplianceTelemetryController {
 
     @GetMapping("/alerts")
     public ResponseEntity<List<Map<String, Object>>> listTenantAlerts() {
-        Optional<CallerClaims> caller = callerIdentity.currentCaller(null, "BROWSER");
+        Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
         if (caller.isEmpty()) return ResponseEntity.status(401).build();
 
         List<Map<String, Object>> alerts = jdbcTemplate.queryForList("""
@@ -47,8 +47,11 @@ public class ComplianceTelemetryController {
 
     @PostMapping("/alerts/{alertId}/acknowledge")
     public ResponseEntity<?> acknowledgeAlert(@PathVariable String alertId) {
-        Optional<CallerClaims> caller = callerIdentity.currentCaller(null, "BROWSER");
+        Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
         if (caller.isEmpty()) return ResponseEntity.status(401).build();
+        if (!callerIdentity.hasGovernanceReviewAuthority()) {
+            return ResponseEntity.status(403).body(Map.of("error", "Governance reviewer authority is required"));
+        }
 
         int updated = jdbcTemplate.update("""
                 UPDATE drift_and_bias_alerts
@@ -69,8 +72,16 @@ public class ComplianceTelemetryController {
 
     @PostMapping("/telemetry/evaluate")
     public ResponseEntity<?> submitAndEvaluateSample(@RequestBody TelemetrySampleRequest req) {
-        Optional<CallerClaims> caller = callerIdentity.currentCaller(null, "BROWSER");
+        Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
         if (caller.isEmpty()) return ResponseEntity.status(401).build();
+        if (!callerIdentity.hasTelemetryIngestAuthority()) {
+            return ResponseEntity.status(403).body(Map.of("error", "Trusted telemetry-ingestor authority is required"));
+        }
+        if (req == null || req.latencyMs() < 0
+                || (req.modelIdentifier() != null && req.modelIdentifier().isBlank())) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "A valid model identifier and non-negative latency are required"));
+        }
 
         monitorService.recordObservation(
                 caller.get().tenantId(),

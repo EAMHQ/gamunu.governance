@@ -30,7 +30,7 @@ public class LicenseGeneratorCli {
         // =====================================================================
         // CUSTOMIZE CUSTOMER LICENSE ENTITLEMENTS HERE
         // =====================================================================
-        String customerName = "Acme Global Bank";
+        String customerName = "NAHAS";
         String editionTier = "ENTERPRISE";          // STARTER | ENTERPRISE | MSP_PARTNER
         int validityMonths = 12;                    // License duration in months (e.g., 1, 6, 12, 24)
         int maxSeats = 500;                         // Maximum active employee seats

@@ -1,19 +1,26 @@
 package com.gamunu.governance.audit;
 
+import com.gamunu.governance.identity.VerifiedCallerIdentity;
+import com.gamunu.governance.identity.VerifiedCallerIdentity.CallerClaims;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 @RestController
 @RequestMapping("/api/v1/audit")
 public class AuditChainVerifier {
 
     private final JdbcTemplate jdbcTemplate;
+    private final VerifiedCallerIdentity callerIdentity;
 
-    public AuditChainVerifier(JdbcTemplate jdbcTemplate) {
+    public AuditChainVerifier(JdbcTemplate jdbcTemplate, VerifiedCallerIdentity callerIdentity) {
         this.jdbcTemplate = jdbcTemplate;
+        this.callerIdentity = callerIdentity;
     }
 
     public record VerificationReport(
@@ -26,6 +33,23 @@ public class AuditChainVerifier {
 
     @GetMapping("/verify/{tenantId}")
     public VerificationReport verifyTenantChain(@PathVariable String tenantId) {
+        Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
+        if (caller.isEmpty()) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
+        if (!callerIdentity.hasGovernanceReviewAuthority()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Governance reviewer authority is required");
+        }
+        if (!caller.get().tenantId().equals(tenantId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Caller is not authorized for the requested tenant");
+        }
+
+        return verifyChain(tenantId);
+    }
+
+    public VerificationReport verifyTenantChainForReport(String tenantId) {
+        return verifyChain(tenantId);
+    }
+
+    private VerificationReport verifyChain(String tenantId) {
         List<Map<String, Object>> rows = jdbcTemplate.queryForList("""
                 SELECT audit_id::text, tenant_id, seq_num, trace_id, subject_id, model,
                        upstream_status, latency_ms, outcome, risk_tags, payload_digest,

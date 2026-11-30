@@ -19,6 +19,7 @@ import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -73,7 +74,7 @@ public class McpGovernanceController {
         long start = System.nanoTime();
         String traceId = UUID.randomUUID().toString();
 
-        Optional<CallerClaims> callerOpt = callerIdentity.currentCaller(null, "AGENT_MCP");
+        Optional<CallerClaims> callerOpt = callerIdentity.currentCaller("AGENT_MCP");
         if (callerOpt.isEmpty()) {
             return ResponseEntity.status(401).body(jsonRpcError(null, -32001, "Valid OIDC Bearer token required."));
         }
@@ -157,13 +158,16 @@ public class McpGovernanceController {
             @PathVariable String approvalId,
             @RequestBody ApprovalDecisionRequest req
     ) {
-        Optional<CallerClaims> reviewerOpt = callerIdentity.currentCaller(null, "BROWSER");
+        Optional<CallerClaims> reviewerOpt = callerIdentity.currentCaller("BROWSER");
         if (reviewerOpt.isEmpty()) {
             return ResponseEntity.status(401).build();
         }
+        if (!callerIdentity.hasGovernanceReviewAuthority()) {
+            return ResponseEntity.status(403).body(Map.of("error", "Governance reviewer authority is required"));
+        }
         CallerClaims reviewer = reviewerOpt.get();
 
-        String normalized = req.decision() != null
+        String normalized = req != null && req.decision() != null
                 ? req.decision().trim().toUpperCase(Locale.ROOT)
                 : "";
         if (!"APPROVED".equals(normalized) && !"REJECTED".equals(normalized)) {
@@ -274,10 +278,7 @@ public class McpGovernanceController {
             throws IOException, InterruptedException {
         McpServerConfig server = configuredMcpServer(serverName);
         URI endpoint = URI.create(server.url());
-        if (endpoint.getHost() == null
-                || !("http".equalsIgnoreCase(endpoint.getScheme()) || "https".equalsIgnoreCase(endpoint.getScheme()))) {
-            throw new IllegalArgumentException("Configured MCP endpoint must be an absolute HTTP or HTTPS URL");
-        }
+        validateMcpEndpoint(endpoint);
 
         int timeoutMs = props.mcp() != null ? props.mcp().readTimeoutMs() : 30_000;
         HttpRequest.Builder request = HttpRequest.newBuilder()
@@ -292,6 +293,39 @@ public class McpGovernanceController {
         }
 
         return httpClient.send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    }
+
+    static void validateMcpEndpoint(URI endpoint) {
+        if (endpoint.getHost() == null) {
+            throw new IllegalArgumentException("Configured MCP endpoint must be an absolute HTTPS URL");
+        }
+        String scheme = endpoint.getScheme();
+        if ("https".equalsIgnoreCase(scheme)) {
+            return;
+        }
+        if ("http".equalsIgnoreCase(scheme) && isLoopbackHost(endpoint.getHost())) {
+            return;
+        }
+        throw new IllegalArgumentException(
+                "Configured MCP endpoint must use HTTPS; HTTP is allowed only for loopback development endpoints");
+    }
+
+    private static boolean isLoopbackHost(String host) {
+        String normalizedHost = host;
+        if (normalizedHost.startsWith("[") && normalizedHost.endsWith("]")) {
+            normalizedHost = normalizedHost.substring(1, normalizedHost.length() - 1);
+        }
+        if ("localhost".equalsIgnoreCase(normalizedHost)) {
+            return true;
+        }
+        if (!normalizedHost.matches("[0-9.]+") && !normalizedHost.contains(":")) {
+            return false;
+        }
+        try {
+            return InetAddress.getByName(normalizedHost).isLoopbackAddress();
+        } catch (IOException ex) {
+            return false;
+        }
     }
 
     private McpServerConfig configuredMcpServer(String serverName) {

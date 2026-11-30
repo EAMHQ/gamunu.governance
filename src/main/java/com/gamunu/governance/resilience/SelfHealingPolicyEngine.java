@@ -93,7 +93,7 @@ public class SelfHealingPolicyEngine implements PolicyEvaluator {
 
         // 1. Resolve cryptographically verified JWT claims
         Optional<CallerClaims> callerOpt = callerIdentity.currentCaller(
-                ctx.tenantId(), ctx.attributes().getOrDefault("clientSurface", "UNKNOWN")
+                ctx.attributes().getOrDefault("clientSurface", "UNKNOWN")
         );
         if (callerOpt.isEmpty()) {
             return new PolicyDecision.Deny(401, "unauthenticated_caller",

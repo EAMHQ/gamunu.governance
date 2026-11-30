@@ -1,0 +1,362 @@
+# Gamunu Governance: Product Architecture
+
+This document describes the implementation currently present in this repository. It is an architecture and file guide, not a claim that every capability described in planning material is fully wired into every runtime path.
+
+## 1. Product at a glance
+
+Gamunu Governance is a Java HTTP service that sits between client applications and AI providers. Its main request path accepts OpenAI-compatible chat-completion requests, authenticates the caller, applies tenant policy and data controls, sends approved requests to a configured upstream, and records completion metadata. Separate APIs govern MCP tool calls, AI asset lifecycle, audit verification, operational controls, and compliance telemetry.
+
+The service is a single Spring Boot application with a PostgreSQL-backed control plane and JVM-local caches. It uses blocking Servlet/MVC APIs and Java `HttpClient`; the application configuration enables Java 21 virtual threads. PostgreSQL is a separate dependency, not embedded in the application container.
+
+## 2. System context and component graph
+
+```mermaid
+flowchart LR
+    Client[Chat clients / internal apps]
+    Admin[Governance reviewers / operators]
+    IdP[OIDC identity provider]
+    Gateway[Gamunu Governance<br/>Spring Boot HTTP service]
+    LLM[Configured LLM upstream]
+    MCP[MCP servers<br/>configured by name]
+    DB[(PostgreSQL)]
+    Monitor[Prometheus / health probes]
+
+    Client -->|Bearer JWT + /v1/chat/completions| Gateway
+    Admin -->|Bearer JWT + governance APIs| Gateway
+    IdP -. issuer/JWKS validation .-> Gateway
+    Gateway -->|approved chat request| LLM
+    Gateway -->|governed JSON-RPC| MCP
+    Gateway <-->|policies, tenant data, audit, inventory,<br/>approvals, alerts, baselines| DB
+    Monitor -->|/actuator/health and exposed management endpoints| Gateway
+```
+
+In the diagram, the identity provider validates tokens through Spring Security's resource-server JWT support. The gateway then reads verified claims from the security context. It does not forward the caller's JWT to configured MCP servers; that integration can use a server-specific bearer token.
+
+## 3. Runtime technology
+
+| Area | Technology in this repository |
+| --- | --- |
+| Language/runtime | Java 21; Eclipse Temurin 21 in the Docker build and runtime stages. |
+| Web application | Spring Boot 4.2.0, Spring MVC/Servlet controllers, embedded Tomcat. |
+| Authentication | Spring Security stateless OAuth2 Resource Server and JWT decoder; guided mode uses local HMAC JWT validation. |
+| HTTP clients | JDK `java.net.http.HttpClient` for chat and MCP upstream calls. |
+| JSON | Jackson is used, but source imports both `com.fasterxml.jackson.databind` and `tools.jackson.databind` namespaces in different components. |
+| Persistence | PostgreSQL, Spring JDBC `JdbcTemplate`, and Flyway SQL migrations. The current domain services use direct JDBC rather than JPA repositories. |
+| Hot caches | Caffeine for tenant policies, model inventory, MCP tool rules, and request/session counters. |
+| Resilience | Resilience4j circuit breaker and bulkhead in the chat policy engine. |
+| Cryptography | JDK SHA-256, HMAC-SHA256, and Ed25519 APIs. |
+| Build and supply chain | Maven Wrapper, Spring Boot Maven plugin, CycloneDX Maven plugin for JSON/XML SBOM output. |
+| Packaging/deployment | Multi-stage Docker image, PostgreSQL Docker Compose service for local use, and a Kubernetes reference manifest. |
+
+`gamunu.deployment-mode` accepts `GATEWAY` or `SIDECAR`, but no distinct sidecar runtime path is apparent in the current Java code. Similarly, `fallback-base-url` is configured but the chat proxy currently sends requests only to `base-url`.
+
+## 4. Main data flows
+
+### 4.1 Chat completion: request to provider and response
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Chat client
+    participant S as Spring Security
+    participant P as ChatProxyController
+    participant E as SelfHealingPolicyEngine
+    participant Cache as TenantPolicyCache / AiInventoryService
+    participant DLP as InboundPromptSanitizer
+    participant U as LLM upstream
+    participant R as SlidingWindowStreamRedactor
+    participant Q as AsyncGovernanceEventSink
+    participant A as HashChainedAuditSink
+    participant DB as PostgreSQL
+
+    C->>S: POST /v1/chat/completions + Bearer JWT
+    S->>S: Validate JWT and populate security context
+    S->>P: Bind ChatCompletionEnvelope
+    P->>P: Create trace ID and GovernanceContext
+    P->>E: evaluatePreFlight(context, mutable payload)
+    E->>S: Extract verified caller claims
+    E->>Cache: Resolve tenant + model policy from RAM
+    E->>E: Enforce tenant/ABAC, kill switch, per-user RPM
+    E->>Cache: Check effective model lifecycle
+    E->>DLP: Inspect inbound message text
+    DLP-->>E: Deny secret or return sanitized payload
+    E-->>P: Allow or Deny
+    alt Denied
+        P-->>C: JSON error + trace ID
+        P->>Q: Queue completion event
+    else Allowed
+        P->>E: Acquire bulkhead and circuit-breaker permission
+        P->>U: POST /v1/chat/completions
+        alt Streaming response
+            U-->>P: SSE data frames
+            P->>R: Inspect each frame / hold tail
+            R-->>P: Redacted frame(s) and completion tail
+            P-->>C: Flush SSE frames
+        else Standard response
+            U-->>P: JSON response body
+            P->>R: Intercept response body
+            R-->>P: Processed response
+            P-->>C: JSON response
+        end
+        P->>Q: Queue outcome, latency and trace context
+        P->>E: Record breaker result and release bulkhead
+    end
+    Q->>A: Persist queued event off request thread
+    A->>DB: Append hash-linked audit row
+    A->>DB: Update matching AI asset telemetry
+    A->>Cache: Record drift/fairness observation in memory
+```
+
+Key details:
+
+1. `SecurityConfig` authenticates requests before application controllers (except explicitly permitted paths). `ChatProxyController` parses the request into `ChatCompletionEnvelope`, keeps unknown top-level JSON fields, builds a trace ID, and creates a governance context.
+2. The injected `PolicyEvaluator` is the primary `SelfHealingPolicyEngine`, rather than the baseline fallback lambda in `DefaultGovernanceHooks`. It reads authenticated JWT claims, resolves tenant and model policy from `TenantPolicyCache`, checks caller and model controls, and mutates the payload when a policy reroutes a model.
+3. `InboundPromptSanitizer` examines string message content. Critical cloud/API credentials cause a denial; other detected PII is replaced when the resolved policy enables redaction.
+4. Upstream calls use `HttpClient`. A configured default upstream key takes precedence; otherwise, the proxy may use the incoming authorization header. The configured upstream URL is `base-url` plus `/v1/chat/completions`.
+5. For streamed responses, `SlidingWindowStreamRedactor` inspects JSON event payloads and holds a 48-character tail across chunks before emitting. For non-streaming responses, the same interceptor interface is called on the response body.
+6. `AsyncGovernanceEventSink` queues completion events to a bounded in-memory queue, then delegates to `HashChainedAuditSink` on a virtual-thread worker. Queue saturation increments a dropped-event counter and logs a warning rather than blocking the request.
+
+The context passed by `ChatProxyController` uses the verified JWT tenant and subject. An optional `X-Gamunu-Tenant` header must match the verified tenant or the request is rejected; the request body's `user` is provider payload data, not caller identity.
+
+### 4.2 Policy, identity, and control-plane refresh
+
+```mermaid
+flowchart LR
+    SQL[(PostgreSQL tenants + governance_policies)]
+    TPC[TenantPolicyCache<br/>@PostConstruct + every 5 s]
+    Caffeine[(Caffeine tenant and policy maps)]
+    Engine[SelfHealingPolicyEngine]
+    JWT[VerifiedCallerIdentity]
+    Guard[HardTenantAndAbacGuard]
+    Control[ChatbotControlController]
+
+    SQL --> TPC --> Caffeine
+    Engine --> Caffeine
+    Engine --> JWT
+    Engine --> Guard
+    Control -->|UPDATE policy state/version| SQL
+    Control -->|refreshAllPolicies now| TPC
+```
+
+The policy cache refreshes active tenants and policies from PostgreSQL every five seconds and keeps the last successfully cached values when a refresh fails. Requests resolve policy in RAM. Matching supports exact model identifiers, a trailing `*` prefix pattern, and a catch-all `*`. Chatbot control updates PostgreSQL and triggers a refresh on the current application node; cross-node propagation otherwise depends on scheduled refreshes.
+
+`SelfHealingPolicyEngine` additionally maintains a Caffeine-backed per-user minute window, a Resilience4j circuit breaker, and a Resilience4j bulkhead. Its fail-open/fail-closed setting is used for exceptions within policy evaluation after a policy's failure mode has been resolved.
+
+### 4.3 MCP: capability filtering, tool calls, and approval
+
+```mermaid
+flowchart TD
+    Agent[Agent / MCP client]
+    MC[McpGovernanceController]
+    JWT[VerifiedCallerIdentity]
+    Guard[McpAgentGuardrailService]
+    Rules[(Caffeine MCP tool rules)]
+    Config[gamunu.mcp.servers config]
+    Server[Selected MCP server]
+    Approval[(PostgreSQL agent_action_approvals)]
+    Audit[GovernanceEventSink]
+    Review[Reviewer decision endpoint]
+
+    Agent -->|/v1/mcp/proxy JSON-RPC| MC
+    MC --> JWT
+    MC -->|tools/list| Server
+    Server -->|tool list| MC
+    MC --> Guard
+    Guard --> Rules
+    MC -->|filter visible tools| Agent
+    MC -->|tools/call| Guard
+    Guard -->|deny or sanitized permitted arguments| MC
+    Guard -->|HITL requested| Approval
+    MC -->|202 pending + approvalId| Agent
+    Review -->|approve/reject for same tenant| Approval
+    MC -->|permitted call| Config
+    Config --> Server
+    MC --> Audit
+```
+
+The request header `X-Gamunu-Mcp-Server` selects a configured server name, not a client-provided URL. For `tools/list`, the controller fetches the configured server's list and filters it using tenant rules and caller clearance. For `tools/call`, the guardrail service applies a per-session call cap, default-deny allowlisting, clearance checks, simple destructive-command pattern detection, and credential scanning. A rule requiring human approval stores a pending approval row and returns HTTP 202 without forwarding the tool call. Otherwise, sanitized arguments are forwarded.
+
+### 4.4 Audit, telemetry, inventory, and compliance
+
+```mermaid
+flowchart LR
+    Request[Chat and MCP completion events]
+    Queue[AsyncGovernanceEventSink]
+    Audit[HashChainedAuditSink]
+    AuditDB[(audit_events<br/>append-only trigger)]
+    Assets[(ai_assets)]
+    Drift[FairnessAndDriftMonitorService<br/>in-memory windows]
+    Baseline[(telemetry_baselines)]
+    Alerts[(drift_and_bias_alerts)]
+    Inventory[AiInventoryService]
+    Reports[Compliance controllers + mapper]
+    Verify[AuditChainVerifier]
+
+    Request --> Queue --> Audit
+    Audit -->|canonical fields + SHA-256 chain| AuditDB
+    Audit -->|counts, PII incidents, average latency| Assets
+    Audit --> Drift
+    Drift -->|scheduled comparison| Baseline
+    Drift -->|bias / latency / refusal alerts| Alerts
+    Inventory --> Assets
+    Reports --> Inventory
+    Reports --> Alerts
+    Reports --> AuditDB
+    Verify --> AuditDB
+    Reports --> Verify
+```
+
+Audit rows are keyed by tenant and sequence number. Each record links to the previous hash; the sink signs the first and each 100th record with Ed25519. The database migration installs a trigger preventing audit-row updates and deletes. The verification API recomputes the SHA-256 chain and checks sequence continuity and `prev_hash` links; it does not verify stored Ed25519 checkpoint signatures.
+
+The audit sink updates matching AI asset aggregate telemetry and records a live observation for the drift monitor. The monitor batches in-memory counters and runs every ten seconds to compare latency/refusal observations with stored baselines and create alerts. The compliance mapper combines tenant configuration, policy/tool counts, audit-chain verification, inventory lifecycle, and unacknowledged alerts into a summary and risk register.
+
+## 5. HTTP surfaces
+
+| Route | Implementation | Purpose |
+| --- | --- | --- |
+| `POST /v1/chat/completions` | `ChatProxyController` | Governed OpenAI-compatible proxy, standard JSON or SSE. |
+| `POST /v1/mcp/proxy` | `McpGovernanceController` | MCP JSON-RPC tools/list and tools/call gateway. |
+| `POST /api/v1/mcp/approvals/{approvalId}/decision` | `McpGovernanceController` | Record a tenant-scoped approval or rejection. |
+| `POST /api/v1/control/chatbots/state` | `ChatbotControlController` | Persist chatbot state / reroute model and refresh policy cache. |
+| `GET /api/v1/audit/verify/{tenantId}` | `AuditChainVerifier` | Verify sequence and hash-chain integrity. |
+| `GET /api/v1/ops/support-bundle` | `SupportBundleController` | Download a ZIP of selected runtime diagnostics. |
+| `/api/v1/inventory/**` | `AiInventoryController` | List assets, factsheets, and update lifecycle metadata. |
+| `/api/v1/compliance/**` | Compliance controllers | Posture, risk register, alerts, acknowledgement, and sample evaluation. |
+| `/api/v1/dev/token` | `DevTokenController` | Local guided-mode token minting; controller is conditional on guided mode. |
+| `/actuator/**` | Spring Boot Actuator | Health and management endpoints as configured in `application.yml`. |
+
+`SecurityConfig` permits `/swagger-ui/**`, `/v3/api-docs/**`, and `/actuator/health/**` without authentication, and requires authentication for other requests. `/api/v1/dev/**` is permitted only when guided mode is enabled with the `dev` profile and the server binds to loopback. `application.yml` disables guided mode by default; `application-dev.yml` is for local development only. Approval decisions, chatbot controls, asset lifecycle changes, and alert acknowledgement require reviewer/admin authority; telemetry ingestion requires a trusted telemetry-ingestor authority.
+
+## 6. Database map and migration order
+
+Flyway applies `src/main/resources/db/migration` on startup. PostgreSQL is the source of durable control-plane state; most request-time decisions are served from JVM caches.
+
+| Migration | Objects introduced or changed | Runtime consumers |
+| --- | --- | --- |
+| `V1__init_control_plane.sql` | `tenants`, `governance_policies`, initial local tenant and policy. | `TenantPolicyCache`, policy engine, control API. |
+| `V2__identity_and_msp_tenants.sql` | Tenant MSP/domain/department fields; policy clearance and autonomous-agent fields. | `TenantPolicyCache`, `HardTenantAndAbacGuard`. |
+| `V3__audit_chain_and_licensing.sql` | Tenant audit mode; `audit_events`, append-only trigger, indexes; `license_revocations`. | `HashChainedAuditSink`, `AuditChainVerifier`, `OfflineLicenseManager`. |
+| `V4__mcp_agent_governance.sql` | `mcp_tool_policies`, `agent_action_approvals`, initial tool rules. | `McpAgentGuardrailService`, `McpGovernanceController`. |
+| `V5__ai_inventory_and_factsheets.sql` | `ai_assets`, tenant model-enforcement flag, initial production asset. | `AiInventoryService`, lifecycle gate, audit telemetry, inventory APIs. |
+| `V6__compliance_and_drift_metrics.sql` | `telemetry_baselines`, `drift_and_bias_alerts`, initial baseline. | `FairnessAndDriftMonitorService`, compliance APIs. |
+
+The data-access code uses parameterized SQL with `JdbcTemplate`; there are no entity/repository files in the current Java source. `application.yml` sets Hibernate schema handling to `validate`, but schema evolution is assigned to Flyway.
+
+## 7. Source-file catalog
+
+### Application entry and configuration
+
+| File | Responsibility and connections |
+| --- | --- |
+| `src/main/java/com/gamunu/governance/GamunuGovernanceApplication.java` | Spring Boot entry point; scans typed configuration and exposes an `ObjectMapper` bean. |
+| `src/main/java/com/gamunu/governance/config/GamunuProperties.java` | Typed `gamunu.*` settings for deployment, setup, upstream, and MCP server configuration. Used by startup validation, security, chat/MCP proxies, and support diagnostics. |
+| `src/main/java/com/gamunu/governance/config/GuidedSetupValidator.java` | Validates guided mode's dev-profile and loopback-bind restrictions and checks the configured upstream URL. |
+
+### Proxy contracts and request handling
+
+| File | Responsibility and connections |
+| --- | --- |
+| `src/main/java/com/gamunu/governance/proxy/ChatProxyController.java` | Main chat endpoint, context/trace creation, policy call, upstream HTTP/SSE transfer, response intercepting, and completion event submission. |
+| `src/main/java/com/gamunu/governance/proxy/DefaultGovernanceHooks.java` | Conditional fallback beans for policy, stream interception, and logging sink. The concrete policy engine, stream redactor, and durable audit path are injected when present. |
+| `src/main/java/com/gamunu/governance/proxy/AsyncGovernanceEventSink.java` | Primary bounded queue/decorator around durable audit persistence; worker writes are outside request threads. |
+| `src/main/java/com/gamunu/governance/proxy/spi/GovernanceContracts.java` | Shared context, allow/deny result, policy evaluator, chunk interceptor, and event sink interfaces. |
+| `src/main/java/com/gamunu/governance/proxy/model/ChatCompletionEnvelope.java` | Chat DTO with known model/messages/stream/user properties and preservation of additional JSON fields. |
+
+### Identity and tenant enforcement
+
+| File | Responsibility and connections |
+| --- | --- |
+| `src/main/java/com/gamunu/governance/identity/SecurityConfig.java` | Stateless JWT security filter chain and guided-mode HMAC vs production issuer-based JWT decoder. |
+| `src/main/java/com/gamunu/governance/identity/VerifiedCallerIdentity.java` | Extracts tenant, subject, email, department, clearance, client surface, and MSP claims from the authenticated JWT; also checks reviewer roles. |
+| `src/main/java/com/gamunu/governance/identity/HardTenantAndAbacGuard.java` | Applies MSP parent, consumer identity/domain, department, clearance, and MCP-surface restrictions to a resolved tenant/policy. |
+| `src/main/java/com/gamunu/governance/identity/DevTokenController.java` | Guided-mode-only local developer JWT endpoint. |
+| `src/main/java/com/gamunu/governance/identity/GuidedSetupSigningKey.java` | Creates the process-local random HMAC key shared by the dev-token issuer and guided-mode JWT decoder; it is not a production signing key. |
+
+### Policy and resilience
+
+| File | Responsibility and connections |
+| --- | --- |
+| `src/main/java/com/gamunu/governance/resilience/TenantPolicyCache.java` | Scheduled PostgreSQL-to-Caffeine refresh and tenant/model policy lookups. |
+| `src/main/java/com/gamunu/governance/resilience/SelfHealingPolicyEngine.java` | Primary policy implementation; orchestrates JWT identity, policy cache, ABAC, rate limiting, chatbot state, inventory, inbound DLP, breaker, and bulkhead. |
+| `src/main/java/com/gamunu/governance/resilience/ChatbotControlController.java` | Updates policy state in PostgreSQL and refreshes the local policy cache. |
+| `src/main/java/com/gamunu/governance/resilience/SupportBundleController.java` | Builds a ZIP of selected sanitized configuration, license, cache, breaker, audit-queue, and JVM diagnostics. |
+
+### Redaction and auditing
+
+| File | Responsibility and connections |
+| --- | --- |
+| `src/main/java/com/gamunu/governance/redaction/PiiRedactionEngine.java` | Detects configured credential/PII patterns and returns a sanitized string plus category tags. Shared by prompt, stream, and MCP checks. |
+| `src/main/java/com/gamunu/governance/redaction/InboundPromptSanitizer.java` | Scans chat message content before provider egress; blocks critical secrets and applies configured PII replacements. |
+| `src/main/java/com/gamunu/governance/redaction/SlidingWindowStreamRedactor.java` | Implements the stream interceptor; parses response chunks, buffers a 48-character tail per trace, and flushes a final sanitized chunk. |
+| `src/main/java/com/gamunu/governance/audit/HashChainedAuditSink.java` | Writes per-tenant sequence/hash-linked audit rows, periodic signed checkpoints, asset telemetry, and drift observations. |
+| `src/main/java/com/gamunu/governance/audit/CryptoUtils.java` | SHA-256 and Ed25519 key/sign/verify utilities shared by audit and licensing code. |
+| `src/main/java/com/gamunu/governance/audit/AuditChainVerifier.java` | Read-only verification API that checks sequence, previous-hash links, and recomputed entry hashes. |
+
+### MCP agent governance
+
+| File | Responsibility and connections |
+| --- | --- |
+| `src/main/java/com/gamunu/governance/mcp/McpGovernanceController.java` | Authenticated JSON-RPC proxy; filters tools/list, submits tools/call for checks, forwards approved calls, records outcomes, and exposes the reviewer decision route. |
+| `src/main/java/com/gamunu/governance/mcp/McpAgentGuardrailService.java` | Scheduled MCP rule cache, allowlist/clearance and argument checks, session call cap, and persistence of HITL approval requests. |
+
+### AI inventory and compliance
+
+| File | Responsibility and connections |
+| --- | --- |
+| `src/main/java/com/gamunu/governance/inventory/AiInventoryService.java` | Scheduled asset cache, lifecycle gate, asynchronous discovery of unknown models, tenant asset listings, and factsheet generation. |
+| `src/main/java/com/gamunu/governance/inventory/AiInventoryController.java` | Tenant-scoped inventory/factsheet endpoints and reviewer-authorized lifecycle updates. |
+| `src/main/java/com/gamunu/governance/compliance/FairnessAndDriftMonitorService.java` | In-memory observations, scheduled baseline comparisons, and persisted drift/fairness alerts. |
+| `src/main/java/com/gamunu/governance/compliance/ComplianceTelemetryController.java` | Tenant alert listing/acknowledgement and telemetry sample submission. |
+| `src/main/java/com/gamunu/governance/compliance/RegulatoryComplianceMapperService.java` | Aggregates tenant state, audit verification, inventory, MCP policies, and alerts into mapped control evidence and a model risk register. |
+| `src/main/java/com/gamunu/governance/compliance/RegulatoryReportController.java` | Tenant-scoped posture and risk-register routes. |
+
+### Licensing and tests
+
+| File | Responsibility and connections |
+| --- | --- |
+| `src/main/java/com/gamunu/governance/licensing/OfflineLicenseManager.java` | Loads and validates an offline Ed25519 license, checks the local revocation table, and exposes license state/features. |
+| `src/main/java/com/gamunu/governance/licensing/LicenseGeneratorCli.java` | Standalone license-token generator example; treat any signing-key material in this utility as sensitive and review key custody before use. |
+| `src/test/java/com/gamunu/governance/GamunuGovernanceApplicationTests.java` | Spring context and chat-envelope round-trip/unknown-field tests. |
+| `src/test/java/com/gamunu/governance/identity/VerifiedCallerIdentityTest.java` | Reviewer-role claim recognition and negative-case tests. |
+| `src/test/java/com/gamunu/governance/resilience/SelfHealingPolicyEngineTest.java` | Per-user rate limit and rerouted-model inventory enforcement tests. |
+
+## 8. Repository-level files
+
+| File | Purpose |
+| --- | --- |
+| `pom.xml` | Java 21 Maven project, dependency declarations, Spring Boot executable packaging, and CycloneDX SBOM generation. |
+| `mvnw`, `mvnw.cmd`, `.mvn/wrapper/maven-wrapper.properties` | Cross-platform Maven Wrapper scripts and Maven distribution selection. |
+| `src/main/resources/application.yml` | Default server, datasource, Flyway, Actuator, virtual-thread, upstream, and MCP settings. |
+| `docker-compose.yml` | Starts a local PostgreSQL 16 container with a persistent named volume; it does not start the gateway. |
+| `Dockerfile` | Builds the app and SBOM in a Java 21 builder stage, then copies them into a non-root Java 21 runtime image. |
+| `deploy/kubernetes/gamunu-gateway.yaml` | Reference Kubernetes Secret, Deployment, and Service; requires production review and secret/config corrections before use. |
+| `scripts/build-and-sign.sh` | Builds an image, extracts its SBOM, and prints Cosign signing/attestation commands. |
+| `docs/developer-setup.md` | Local development, configuration, deployment, route, and troubleshooting instructions. |
+| `AGENT.md` | Engineering/shipping blueprint and stated architecture invariants; consult implementation when distinguishing stated intent from runtime wiring. |
+| `HELP.md` | Brief local authentication and MCP configuration notes. |
+| `.github/workflows/ci-cd.yml` | GitHub Actions validation and pull-request auto-merge workflow. |
+| `.gitignore`, `.dockerignore`, `.gitattributes` | Git/build exclusions, Docker build-context exclusions, and text line-ending rules. |
+
+Generated `target/` classes, JARs, reports, and SBOM files are build outputs and are not source-of-truth implementation files.
+
+## 9. Important implementation boundaries
+
+- **Per-node state:** Caffeine caches, request counters, circuit-breaker state, and live telemetry buckets are local to a JVM. Database refreshes keep nodes updated, but this is not a shared distributed cache.
+- **Database availability:** Policy, MCP-rule, and inventory refreshers retain cached data on refresh errors. The MCP and inventory refreshers log failures; policy cache also exposes a database-reachability flag used in diagnostics.
+- **Auditing:** The queue is bounded and intentionally lossy under saturation. Audit records contain metadata and digests, not stored prompt bodies. The schema includes privacy modes, but the current sink writes metadata fields and does not implement full-content/encrypted-content audit modes.
+- **Policy extensions:** `DefaultGovernanceHooks` provides fallback implementations, while Spring's primary/concrete beans provide the runtime policy, redaction, and durable audit implementations.
+- **Configuration vs behavior:** A declared fallback upstream URL is not used by the current chat routing method. The configured deployment mode is consumed in diagnostics/startup logging, but the code does not select separate gateway/sidecar execution strategies.
+- **Security/deployment review:** The Kubernetes manifest is illustrative. Guided mode is enabled by the checked-in application default, so server deployments must set it deliberately to `false` and supply an issuer. Verify environment-variable names against Spring binding and review operational endpoints and secret injection before deployment.
+- **Data boundaries:** MCP approval and control-plane APIs use authenticated caller context, while each controller applies its own tenant/reviewer checks. Verify endpoint-level authorization against deployment requirements; the global security chain requires authentication but does not impose a universal reviewer role on every administrative route.
+- **Serialization boundary:** The repository currently mixes Jackson package namespaces. The app entry point and chat DTO use `com.fasterxml.jackson`, while MCP, licensing, support-bundle, and stream-redaction code import `tools.jackson`. Treat this as a deliberate compatibility area to check when changing dependencies or serialization behavior.
+- **Response redaction shape:** `SlidingWindowStreamRedactor` reads `choices[0].delta.content`, which is the streamed-delta shape. The standard non-stream chat response commonly uses `choices[0].message.content`, and `ChatProxyController` does not call `onComplete` on the non-stream path. The current response interceptor therefore does not demonstrate effective non-stream content redaction.
+- **Approval lifecycle:** The MCP approval endpoint changes a pending row to `APPROVED` or `REJECTED`; no pending tool-call replay or execution-after-approval path is present in the current controller.
+
+## 10. Build and runtime lifecycle
+
+1. Maven compiles the Java 21 source and packages the Spring Boot application; the package phase generates CycloneDX BOM files under `target/`.
+2. Flyway applies pending SQL migrations during application startup.
+3. Spring creates the MVC controllers, security chain, service beans, and the scheduled cache/telemetry refresh jobs.
+4. The service listens on port `8080` by default. Local Compose provides only PostgreSQL; run the application separately with the Maven Wrapper or packaged JAR.
+5. The Docker build repeats the Maven package step, copies the executable JAR and BOM to a smaller Java runtime image, runs as UID/GID `10001`, and probes `/actuator/health`.
+6. Kubernetes runs multiple gateway replicas behind a Service. Each replica has its own in-memory caches and background workers and connects to the configured PostgreSQL database and provider endpoints.

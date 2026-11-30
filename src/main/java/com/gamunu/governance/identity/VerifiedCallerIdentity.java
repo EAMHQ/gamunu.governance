@@ -24,6 +24,11 @@ public class VerifiedCallerIdentity {
             "GOVERNANCE:ADMIN",
             "GOVERNANCE:REVIEW"
     );
+    private static final Set<String> TELEMETRY_INGEST_ROLES = Set.of(
+            "GOVERNANCE_TELEMETRY_INGESTOR",
+            "ROLE_GOVERNANCE_TELEMETRY_INGESTOR",
+            "GOVERNANCE:TELEMETRY_INGEST"
+    );
 
     public record CallerClaims(
             String subject,
@@ -40,7 +45,7 @@ public class VerifiedCallerIdentity {
      * Extracts cryptographically verified OIDC/JWT claims from Spring Security's ThreadLocal context
      * in microseconds—zero network or DB calls.
      */
-    public Optional<CallerClaims> currentCaller(String fallbackTenantHeader, String surfaceHeader) {
+    public Optional<CallerClaims> currentCaller(String surfaceHeader) {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
         if (auth == null || !(auth.getPrincipal() instanceof Jwt jwt)) {
             return Optional.empty();
@@ -48,7 +53,10 @@ public class VerifiedCallerIdentity {
 
         String subject = jwt.getSubject() != null ? jwt.getSubject() : "unknown-sub";
         String email = firstNonBlank(jwt.getClaimAsString("email"), jwt.getClaimAsString("preferred_username"), "");
-        String tenantId = firstNonBlank(jwt.getClaimAsString("gamunu_tenant"), fallbackTenantHeader, "default-tenant");
+        String tenantId = firstNonBlank(jwt.getClaimAsString("gamunu_tenant"));
+        if (tenantId.isBlank()) {
+            return Optional.empty();
+        }
         String idpTid = firstNonBlank(jwt.getClaimAsString("tid"), "");
         String department = firstNonBlank(jwt.getClaimAsString("department"), "GENERAL").toUpperCase();
         String mspOrgId = jwt.getClaimAsString("msp_org_id");
@@ -81,6 +89,26 @@ public class VerifiedCallerIdentity {
         return isGovernanceReviewRole(jwt.getClaims().get("role"));
     }
 
+    public boolean hasTelemetryIngestAuthority() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !(auth.getPrincipal() instanceof Jwt jwt)) {
+            return false;
+        }
+
+        if (auth.getAuthorities().stream()
+                .map(authority -> authority.getAuthority().toUpperCase(Locale.ROOT))
+                .anyMatch(this::isTelemetryIngestRole)) {
+            return true;
+        }
+
+        Object rolesClaim = jwt.getClaims().get("roles");
+        if (rolesClaim instanceof Collection<?> roles) {
+            return roles.stream().anyMatch(this::isTelemetryIngestRole);
+        }
+
+        return isTelemetryIngestRole(jwt.getClaims().get("role"));
+    }
+
     private boolean isGovernanceReviewRole(Object role) {
         if (!(role instanceof String value)) {
             return false;
@@ -89,6 +117,15 @@ public class VerifiedCallerIdentity {
         return GOVERNANCE_REVIEW_ROLES.contains(normalized)
                 || normalized.equals("SCOPE_GOVERNANCE:ADMIN")
                 || normalized.equals("SCOPE_GOVERNANCE:REVIEW");
+    }
+
+    private boolean isTelemetryIngestRole(Object role) {
+        if (!(role instanceof String value)) {
+            return false;
+        }
+        String normalized = value.trim().toUpperCase(Locale.ROOT);
+        return TELEMETRY_INGEST_ROLES.contains(normalized)
+                || normalized.equals("SCOPE_GOVERNANCE:TELEMETRY_INGEST");
     }
 
     private ClearanceLevel parseClearance(String raw) {

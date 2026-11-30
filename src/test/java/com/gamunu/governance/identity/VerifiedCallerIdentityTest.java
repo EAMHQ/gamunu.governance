@@ -10,6 +10,7 @@ import org.springframework.security.oauth2.server.resource.authentication.JwtAut
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class VerifiedCallerIdentityTest {
@@ -42,5 +43,39 @@ class VerifiedCallerIdentityTest {
                 jwt, List.of(new SimpleGrantedAuthority("SCOPE_chat:write"))));
 
         assertFalse(callerIdentity.hasGovernanceReviewAuthority());
+    }
+
+    @Test
+    void requiresTenantClaimAndDoesNotUseFallbackHeader() {
+        Jwt jwt = Jwt.withTokenValue("test-token")
+                .header("alg", "none")
+                .subject("user-1")
+                .build();
+        SecurityContextHolder.getContext().setAuthentication(new JwtAuthenticationToken(jwt));
+
+        assertTrue(callerIdentity.currentCaller("BROWSER").isEmpty());
+    }
+
+    @Test
+    void usesVerifiedTenantClaim() {
+        Jwt jwt = Jwt.withTokenValue("test-token")
+                .header("alg", "none")
+                .subject("user-1")
+                .claim("gamunu_tenant", "tenant-a")
+                .build();
+        SecurityContextHolder.getContext().setAuthentication(new JwtAuthenticationToken(jwt));
+
+        assertEquals("tenant-a", callerIdentity.currentCaller("BROWSER").orElseThrow().tenantId());
+    }
+
+    @Test
+    void recognizesTelemetryIngestorRole() {
+        Jwt jwt = Jwt.withTokenValue("test-token")
+                .header("alg", "none")
+                .claim("roles", List.of("GOVERNANCE_TELEMETRY_INGESTOR"))
+                .build();
+        SecurityContextHolder.getContext().setAuthentication(new JwtAuthenticationToken(jwt));
+
+        assertTrue(callerIdentity.hasTelemetryIngestAuthority());
     }
 }
