@@ -21,6 +21,14 @@ public final class GovernanceContracts {
 
     public interface PolicyEvaluator{
         PolicyDecision evaluatePreFlight(GovernanceContext context, Map<String, Object> requestPayload);
+
+        default boolean tryAcquireUpstreamPermission() {
+            return true;
+        }
+
+        default void recordUpstreamResult(boolean successful, long durationNanos) {}
+
+        default void releaseUpstreamPermission() {}
     }
 
     public interface StreamChunkInterceptor{

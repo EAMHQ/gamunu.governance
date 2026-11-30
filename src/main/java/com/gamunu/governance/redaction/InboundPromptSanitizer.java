@@ -46,6 +46,7 @@ public class InboundPromptSanitizer {
 
                     // Hard-block raw cloud/API credentials from ever leaving the corporate boundary
                     if (res.containsCriticalSecret()) {
+                        recordDetectedTags(ctx, allDetectedTags);
                         log.warn("[DLP-BLOCK] Blocked outbound cloud/API secret in traceId={} tags={}",
                                 ctx.traceId(), res.detectedCategories());
                         return Optional.of(new PolicyDecision.Deny(422, "critical_secret_detected",
@@ -60,9 +61,14 @@ public class InboundPromptSanitizer {
         }
 
         if (!allDetectedTags.isEmpty()) {
+            recordDetectedTags(ctx, allDetectedTags);
             log.info("[DLP-REDACTED] traceId={} scrubbed entities={}", ctx.traceId(), allDetectedTags);
         }
 
         return Optional.empty();
+    }
+
+    private void recordDetectedTags(GovernanceContext ctx, Set<String> detectedTags) {
+        ctx.attributes().put("riskTags", String.join(",", detectedTags));
     }
 }

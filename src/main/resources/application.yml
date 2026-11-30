@@ -46,6 +46,10 @@ gamunu:
     default-api-key: ${GAMUNU_UPSTREAM_API_KEY:}
     connect-timeout-ms: 3000
     read-timeout-ms: 60000
+  mcp:
+    connect-timeout-ms: 3000
+    read-timeout-ms: 30000
+    servers: {}
 
 services:
   postgres:
