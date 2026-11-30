@@ -1,5 +1,6 @@
 package com.gamunu.governance.audit;
 
+import com.gamunu.governance.compliance.FairnessAndDriftMonitorService;
 import com.gamunu.governance.proxy.spi.GovernanceContracts.GovernanceContext;
 import com.gamunu.governance.proxy.spi.GovernanceContracts.GovernanceEventSink;
 import org.slf4j.Logger;
@@ -28,15 +29,18 @@ public class HashChainedAuditSink implements GovernanceEventSink {
     private record ChainTip(long seqNum, String lastHash) {}
 
     private final JdbcTemplate jdbcTemplate;
+    private final FairnessAndDriftMonitorService driftMonitor;
     private final PrivateKey checkpointSigningKey;
     private final PublicKey checkpointVerifyKey;
     private final ConcurrentHashMap<String, ChainTip> tenantChainTips = new ConcurrentHashMap<>();
 
     public HashChainedAuditSink(
             JdbcTemplate jdbcTemplate,
+            FairnessAndDriftMonitorService driftMonitor,
             @Value("${gamunu.audit.signing-private-key-b64:}") String configuredPrivKeyB64
     ) throws Exception {
         this.jdbcTemplate = jdbcTemplate;
+        this.driftMonitor = driftMonitor;
         if (configuredPrivKeyB64 != null && !configuredPrivKeyB64.isBlank()) {
             this.checkpointSigningKey = CryptoUtils.decodeEd25519PrivateKey(configuredPrivKeyB64);
             this.checkpointVerifyKey = null;
@@ -108,6 +112,13 @@ public class HashChainedAuditSink implements GovernanceEventSink {
 
             tenantChainTips.put(tenantId, new ChainTip(nextSeq, entryHash));
         }
+        driftMonitor.recordObservation(
+                tenantId,
+                ctx.requestedModel(),
+                latencyMs,
+                outcome,
+                ctx.attributes().get("telemetrySample")
+        );
     }
 
     public static String canonicalString(

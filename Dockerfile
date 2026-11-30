@@ -1,0 +1,47 @@
+# ==============================================================================
+# Stage 1: Build JAR & CycloneDX SBOM
+# ==============================================================================
+FROM eclipse-temurin:21-jdk-alpine AS builder
+WORKDIR /workspace
+
+# Install Maven for deterministic container builds
+RUN apk add --no-cache maven
+
+# Cache dependencies first for fast incremental builds
+COPY pom.xml .
+RUN mvn dependency:go-offline -B
+
+# Copy source & Flyway migrations, then build executable JAR + target/bom.json
+COPY src ./src
+RUN mvn clean package -DskipTests -B
+
+# ==============================================================================
+# Stage 2: Hardened Rootless Production Runtime (JRE 21 Only)
+# ==============================================================================
+FROM eclipse-temurin:21-jre-alpine AS runtime
+
+# Install curl solely for container healthchecks, then clear package cache
+RUN apk add --no-cache curl && rm -rf /var/cache/apk/*
+
+# Create dedicated non-root system user & group (UID 10001)
+RUN addgroup -g 10001 -S gamunu && \
+    adduser -u 10001 -S gamunu -G gamunu
+
+WORKDIR /app
+
+# Copy compiled artifact and CycloneDX SBOM from builder stage
+COPY --from=builder --chown=10001:10001 /workspace/target/*.jar /app/gamunu-governance.jar
+COPY --from=builder --chown=10001:10001 /workspace/target/bom.json /app/sbom/bom.json
+
+# Drop all root privileges permanently
+USER 10001:10001
+
+EXPOSE 8080
+
+# Production JVM flags: Generational ZGC + container-aware heap sizing + writable /tmp
+ENV JAVA_TOOL_OPTIONS="-XX:+UseZGC -XX:+ZGenerational -XX:MaxRAMPercentage=75.0 -Djava.io.tmpdir=/tmp"
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
+  CMD curl -fsS http://localhost:8080/actuator/health || exit 1
+
+ENTRYPOINT ["java", "-jar", "/app/gamunu-governance.jar"]
