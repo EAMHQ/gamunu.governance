@@ -80,7 +80,7 @@ Run the following commands in PowerShell from the repository root.
    .\mvnw.cmd spring-boot:run -Dspring-boot.run.profiles=dev
    ```
 
-   The `dev` profile binds the application to `127.0.0.1` and enables local guided authentication so a developer can try the API without first configuring an OIDC issuer. Guided mode is disabled by default in `application.yml`. Treat this profile as local-only: it is not suitable for a shared machine, public endpoint, or production.
+   The `dev` profile binds the application to `127.0.0.1` and enables local guided authentication so a developer can try the API without first configuring an OIDC issuer. The current `application.yml` property default is guided mode on, but startup permits guided mode only with the loopback-bound `dev` profile. Set `GAMUNU_SETUP_GUIDED_MODE=false` explicitly in shared/server/production deployments. Treat this profile as local-only.
 
 4. Check application health:
 
@@ -120,7 +120,7 @@ Configuration is defined in `src/main/resources/application.yml`, with typed `ga
 | --- | --- | --- |
 | HTTP port | `SERVER_PORT` | Listening port; default is `8080`. Keep the container port and service/ingress target port consistent if changed. |
 | Deployment mode | `GAMUNU_DEPLOYMENT_MODE` | `GATEWAY` or `SIDECAR`; default is `GATEWAY`. |
-| Guided setup | `GAMUNU_SETUP_GUIDED_MODE` | Local guided authentication switch. Defaults to disabled. It is enabled by `application-dev.yml` only for isolated local development; do not enable it for shared/server/production deployments. |
+| Guided setup | `GAMUNU_SETUP_GUIDED_MODE` | Local guided authentication switch. The current application property default is enabled, but code restricts it to the loopback-bound `dev` profile. Explicitly set it to `false` for shared/server/production deployments. |
 | Upstream base URL | `GAMUNU_UPSTREAM_BASE_URL` | HTTP(S) base URL for the LLM provider. The proxy appends `/v1/chat/completions`. |
 | Upstream fallback URL | `GAMUNU_UPSTREAM_FALLBACK_URL` | A property is declared, but the current routing implementation does not reference it. Do not rely on automatic fallback routing. |
 | Database URL | `GAMUNU_DB_URL` or `SPRING_DATASOURCE_URL` | JDBC URL for PostgreSQL. Default development configuration points to a local database. |
@@ -239,7 +239,7 @@ The sample Service is cluster-internal; configure an approved ingress or gateway
 
 ## 9. HTTP endpoints
 
-All application endpoints require a valid authenticated JWT unless otherwise noted below. Guided mode adds a local developer token endpoint; it must remain disabled outside isolated local evaluation. The security configuration permits the health path and developer endpoint without authentication. It also permits `/swagger-ui/**` and `/v3/api-docs/**` if those paths are provided by the deployed application.
+Most application endpoints require a valid authenticated JWT unless otherwise noted below. The developer token endpoint is available only in the isolated `dev` profile with guided mode and loopback binding. Health and API documentation routes are public if present in the deployed application. Set `GAMUNU_SETUP_GUIDED_MODE=false` for shared or production deployments.
 
 | Method | Path | Purpose |
 | --- | --- | --- |

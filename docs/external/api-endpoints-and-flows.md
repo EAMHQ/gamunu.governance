@@ -1,4 +1,4 @@
-# API endpoints, payloads, and request flows
+# External API endpoints, payloads, and request flows
 
 This guide describes the HTTP API implemented in the current repository. It is
 for application developers, operators, and governance reviewers who need to
@@ -25,13 +25,14 @@ Authorization: Bearer <OIDC_ACCESS_TOKEN>
 Content-Type: application/json
 ```
 
-Guided authentication is disabled by default. For isolated local development
-only, activate the `dev` profile, which binds the service to loopback and turns
-guided mode on. In that profile, `POST /api/v1/dev/token` mints an evaluation
-token without authentication. Its process-local random signing key means
-tokens stop working after the application restarts. Never enable guided mode
-for a shared or production deployment; configure the production OIDC issuer
-instead.
+The current `application.yml` property default is guided authentication on,
+but the application only permits it in the loopback-bound `dev` profile.
+Without that profile, leaving guided mode on causes startup to fail closed.
+For isolated local development, activate the `dev` profile; there
+`POST /api/v1/dev/token` mints an evaluation token without authentication.
+Its process-local random signing key means tokens stop working after restart.
+Set `GAMUNU_SETUP_GUIDED_MODE=false` explicitly in shared or production
+deployments and configure the production OIDC issuer.
 
 The verified JWT may provide these claims used by the application:
 

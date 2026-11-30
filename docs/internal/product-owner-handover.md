@@ -14,7 +14,7 @@ tenant provisioning.
 > current code. Complete the release blockers in section 3 before making those
 > guarantees.
 
-Related guides: [developer setup](./developer-setup.md) and
+Related guides: [developer setup](../external/developer-setup.md) and
 [product architecture](./architecture.md).
 
 ## 1. Understand what you are handing over
@@ -52,8 +52,10 @@ record and confirm these items with the customer:
    or an isolated deployment managed by you. The `SIDECAR` setting exists, but
    the code does not currently implement a separate sidecar runtime mode.
 3. **Isolation expectation:** Dedicated runtime/database or shared deployment.
-   Until tenant provisioning and authorization gaps are fixed, do not sell a
-   shared installation as a proven hard-isolation boundary.
+   Tenant-aware request checks exist, but there is no tenant provisioning API
+   or self-service organization setup. Do not sell a shared installation as a
+   proven hard-isolation boundary without end-to-end testing of every route and
+   background job.
 4. **Identity provider:** OIDC issuer URL, expected JWT claims, user email
    domain, and who will configure groups/roles. Never ask the customer to send
    you bearer tokens or passwords.
@@ -74,12 +76,12 @@ API keys in the release record.
 
 | Requirement | What the repository currently does | Owner action before promising it |
 | --- | --- | --- |
-| Separate companies | Database tables and selected APIs are tenant-aware; JWT `gamunu_tenant` is used by policy and data paths. A seeded `default-tenant` exists. There is no tenant provisioning/admin API, and some administrative routes accept caller-supplied tenant IDs. | Implement and security-test tenant creation, role-checked administration, tenant-bound authorization, and isolation tests. Prefer a separate customer deployment/database until shared-tenant boundaries are proven. |
+| Separate companies | Database tables and request paths are tenant-aware; verified JWT `gamunu_tenant` claims scope policy checks and tenant APIs. Sensitive control, approval, audit, and lifecycle operations have reviewer/tenant checks. There is no tenant provisioning/admin API or self-service setup. | Implement tenant creation and test isolation across every route/background job. Prefer a separate customer deployment/database until shared-tenant boundaries are proven. |
 | Seats / users | The license generator has a `maxSeats` value and the license manager can expose it. The application does not count or reject users when a seat limit is exceeded. | Implement a defined seat-counting rule, enforcement at the right boundary, license status handling, and tests. Until then, seat counts are contractual/manual only, not a technical lock. |
 | Tenant limit | The sample generator includes `maxTenants`, but the runtime license payload/state does not enforce it. There is no tenant provisioning flow. | Implement tenant entitlement checks and auditable provisioning before quoting an enforced limit. |
 | Commercial license issuance | The example generator contains vendor signing-key material in source code. Treat that key as compromised. The example is not an approved production key-management workflow. | Remove/rotate the exposed key; generate a new vendor key in approved offline/HSM/KMS custody; rotate the public verification key in the application; then test issue/verify/revoke/renew end to end. Do not use the checked-in generator for customer licenses. |
 | Commercial entitlement enforcement | The license manager checks a token at startup and has a local revocation table, but the application does not enforce all advertised entitlements. In particular, feature/seat/tenant/RPM claims are not a complete runtime gate. | Define fail-open/fail-closed behavior with product/security, implement and test the entitlements, and define a secure revocation/update procedure. |
-| Admin security | The global security chain requires authentication for most API routes, but it does not universally require a governance-admin role. For example, chatbot state control is an authenticated route with caller-provided tenant and policy IDs. | Add role checks, derive tenant scope from verified claims, and test cross-tenant denial for every administrative endpoint before production. |
+| Admin security | The global security chain requires authentication, while sensitive actions apply endpoint-specific reviewer/admin roles and tenant checks. Some operational endpoints, such as the support bundle, do not have a dedicated support-role check. | Map reviewer and telemetry-ingestor roles from trusted IdP claims; verify authorization for each endpoint and add a support-role boundary if customer requirements demand it. |
 | Production readiness | The Kubernetes YAML is illustrative and has configuration that needs correction; the container build skips tests. Some architecture claims are aspirational rather than implemented. | Treat security review, corrected deployment configuration, passing tests/scans, backups/restore, and a customer-like acceptance test as release gates. |
 
 These are not configuration steps that an operator can fix just by setting an
@@ -213,7 +215,7 @@ variables does not make seat, tenant, feature, or throughput limits enforced.
 
 ### 5.4 Deploy and verify
 
-Adapt [the Kubernetes reference manifest](../deploy/kubernetes/gamunu-gateway.yaml)
+Adapt [the Kubernetes reference manifest](../../deploy/kubernetes/gamunu-gateway.yaml)
 to the customer's environment; do not apply it unchanged. It contains
 illustrative secret placeholders, including an upstream variable name that
 doesn't match the application's `GAMUNU_UPSTREAM_API_KEY` binding. Inject
