@@ -2,7 +2,8 @@
 
 **Review date:** 2026-12-01
 **Scope:** HTTP controllers, request flows, and their authorization boundaries in
-the current repository. Read-only static review; no application code was changed.
+the repository at the time of the initial review. This is a historical review
+snapshot; the remediation status below reflects the current working tree.
 
 ## Summary
 
@@ -191,3 +192,26 @@ default.
 6. Normalize API validation, error contracts, and production transport policy.
 7. Add endpoint-level tests for authorization, validation, success, and error
    paths before release.
+
+## Remediation status
+
+The following status was checked against the current working tree. The focused
+security regression tests pass; the full application-context tests still need
+an available PostgreSQL service to run.
+
+| # | Status |
+|---|---|
+| 1 | **Fixed:** guided mode is disabled by default, available only with the `dev` profile and loopback binding, and uses a random process-local signing key. |
+| 2 | **Fixed:** chatbot controls require reviewer/admin authority and the verified tenant; required values and reroute targets are validated. |
+| 3 | **Fixed:** chat governance/audit context comes from verified JWT claims; a conflicting tenant header is rejected. |
+| 4 | **Fixed:** MCP approval decisions require reviewer/admin authority and remain scoped to the reviewer's tenant. |
+| 5 | **Fixed:** alert acknowledgement is reviewer/admin-only; telemetry submission requires a trusted telemetry-ingestor role and validates latency/model input. |
+| 6 | **Fixed:** public audit verification requires reviewer/admin authority and the caller's own tenant. Internal compliance posture aggregation uses a separate service path. |
+| 7 | **Retained and documented:** approval records a decision only; it does not execute or replay the pending tool call. This is a workflow limitation, not an authorization bypass, and no new replay behavior was added to avoid altering business semantics. |
+| 8 | **Partially addressed:** failures before an SSE response starts return structured JSON; failures after it starts emit an SSE notice. Upstream HTTP errors continue to map to gateway errors, so clients should follow the documented gateway contract rather than expect provider status preservation. |
+| 9 | **Fixed:** chatbot control requests validate tenant, policy, state, and the required reroute model. |
+| 10 | **Fixed:** configured MCP endpoints require HTTPS, except HTTP endpoints on loopback for local development. |
+
+Focused tests added for the authorization, tenant isolation, guided-mode,
+request-validation, and MCP-transport controls. A full test run is still
+required in an environment where PostgreSQL is available.

@@ -2,6 +2,8 @@ package com.gamunu.governance.proxy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.gamunu.governance.config.GamunuProperties;
+import com.gamunu.governance.identity.VerifiedCallerIdentity;
+import com.gamunu.governance.identity.VerifiedCallerIdentity.CallerClaims;
 import com.gamunu.governance.proxy.model.ChatCompletionEnvelope;
 import com.gamunu.governance.proxy.spi.GovernanceContracts.*;
 import jakarta.servlet.http.HttpServletRequest;
@@ -26,6 +28,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 
@@ -40,6 +43,7 @@ public class ChatProxyController {
     private final StreamChunkInterceptor streamInterceptor;
     private final GovernanceEventSink eventSink;
     private final ObjectMapper objectMapper;
+    private final VerifiedCallerIdentity callerIdentity;
     private final HttpClient httpClient;
 
     public ChatProxyController(
@@ -47,13 +51,15 @@ public class ChatProxyController {
             PolicyEvaluator policyEvaluator,
             StreamChunkInterceptor streamInterceptor,
             GovernanceEventSink eventSink,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            VerifiedCallerIdentity callerIdentity
     ) {
         this.props = props;
         this.policyEvaluator = policyEvaluator;
         this.streamInterceptor = streamInterceptor;
         this.eventSink = eventSink;
         this.objectMapper = objectMapper;
+        this.callerIdentity = callerIdentity;
         // Java 21 HttpClient backed by Virtual Threads for high-concurrency SSE streaming
         this.httpClient = HttpClient.newBuilder()
                 .executor(Executors.newVirtualThreadPerTaskExecutor())
@@ -65,7 +71,7 @@ public class ChatProxyController {
     public void proxyChatCompletions(
             @RequestBody ChatCompletionEnvelope envelope,
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
-            @RequestHeader(value = "X-Gamunu-Tenant", defaultValue = "default-tenant") String tenantId,
+            @RequestHeader(value = "X-Gamunu-Tenant", required = false) String requestedTenantId,
             HttpServletRequest servletRequest,
             HttpServletResponse servletResponse
     ) throws Exception {
@@ -73,15 +79,31 @@ public class ChatProxyController {
         String traceId = UUID.randomUUID().toString();
         servletResponse.setHeader("X-Gamunu-Trace-Id", traceId);
 
+        Optional<CallerClaims> callerOpt = callerIdentity.currentCaller("BROWSER");
+        if (callerOpt.isEmpty()) {
+            writeJsonError(servletResponse, 401, "missing_verified_tenant",
+                    "A valid token with a verified tenant claim is required.", traceId);
+            return;
+        }
+        CallerClaims caller = callerOpt.get();
+
         Map<String, Object> unifiedPayload = envelope.toUnifiedMap();
         GovernanceContext ctx = new GovernanceContext(
                 traceId,
-                tenantId,
-                envelope.getUser() != null ? envelope.getUser() : "anonymous",
+                caller.tenantId(),
+                caller.subject(),
                 envelope.getModel(),
                 envelope.isStreaming(),
                 new HashMap<>(Map.of("clientIp", servletRequest.getRemoteAddr()))
         );
+
+        if (requestedTenantId != null && !requestedTenantId.isBlank()
+                && !caller.tenantId().equals(requestedTenantId)) {
+            writeJsonError(servletResponse, 403, "tenant_header_mismatch",
+                    "The requested tenant does not match the authenticated caller.", traceId);
+            eventSink.recordCompletion(ctx, 403, elapsedMs(startNanos), "DENIED:tenant_header_mismatch");
+            return;
+        }
 
         // 1. Pre-Flight Governance Check (Evaluated in RAM in < 1ms)
         PolicyDecision decision = policyEvaluator.evaluatePreFlight(ctx, unifiedPayload);
@@ -162,10 +184,7 @@ public class ChatProxyController {
         int status = upstreamResp.statusCode();
 
         if (status >= 400) {
-            try (InputStream errStream = upstreamResp.body()) {
-                String errBody = new String(errStream.readAllBytes(), StandardCharsets.UTF_8);
-                log.warn("Upstream returned HTTP {} for stream traceId={}: {}", status, ctx.traceId(), errBody);
-            }
+            upstreamResp.body().close();
             handleChatbotIssueGracefully(true, servletResponse, ctx.traceId(),
                     "AI Provider reported an issue (HTTP " + status + "). Please retry shortly.");
             eventSink.recordCompletion(ctx, status, elapsedMs(startNanos), "UPSTREAM_HTTP_" + status);
@@ -282,17 +301,15 @@ public class ChatProxyController {
         }
     }
 
-    /**
-     * Handles pre-stream failures cleanly so the chatbot UI renders an actionable message instead of hanging.
-     */
+    /** Returns a JSON gateway error before a stream starts and an SSE notice after it has started. */
     private void handleChatbotIssueGracefully(boolean streaming, HttpServletResponse resp, String traceId, String notice) throws Exception {
-        if (streaming) {
-            resp.setStatus(HttpServletResponse.SC_OK);
-            resp.setContentType(MediaType.TEXT_EVENT_STREAM_VALUE);
-            injectMidStreamAlert(resp.getOutputStream(), traceId, notice);
-        } else {
-            writeJsonError(resp, 502, "upstream_provider_issue", notice, traceId);
+        if (resp.isCommitted()) {
+            if (streaming) {
+                injectMidStreamAlert(resp.getOutputStream(), traceId, notice);
+            }
+            return;
         }
+        writeJsonError(resp, 502, "upstream_provider_issue", notice, traceId);
     }
 
     private void writeSseEvent(OutputStream out, String dataPayload) throws IOException {

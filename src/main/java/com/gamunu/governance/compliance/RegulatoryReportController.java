@@ -29,14 +29,14 @@ public class RegulatoryReportController {
 
     @GetMapping("/posture")
     public ResponseEntity<Map<String, Object>> getRegulatoryPosture() {
-        Optional<CallerClaims> caller = callerIdentity.currentCaller(null, "BROWSER");
+        Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
         if (caller.isEmpty()) return ResponseEntity.status(401).build();
         return ResponseEntity.ok(mapperService.generateCompliancePosture(caller.get().tenantId()));
     }
 
     @GetMapping("/risk-register")
     public ResponseEntity<List<AssetRiskAssessment>> getDynamicRiskRegister() {
-        Optional<CallerClaims> caller = callerIdentity.currentCaller(null, "BROWSER");
+        Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
         if (caller.isEmpty()) return ResponseEntity.status(401).build();
         return ResponseEntity.ok(mapperService.evaluateDynamicRiskRegister(caller.get().tenantId()));
     }
