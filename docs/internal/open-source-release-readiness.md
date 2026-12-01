@@ -1,8 +1,8 @@
 # Open-source release readiness (EAM internal)
 
 **Status: not ready to make the repository public.** This record summarizes
-the checks run on the local `chore/open-source-readiness` branch and lists
-owner actions that cannot be completed from the working tree.
+the local checks and the first GitHub Actions push run, and lists remaining
+owner actions.
 
 ## Verified in this working session
 
@@ -11,6 +11,14 @@ owner actions that cannot be completed from the working tree.
 - The Maven build completed with 73 tests passing and no failures. The
   dependency license gate passed and generated `THIRD_PARTY_LICENSES.md` with
   111 dependency entries.
+- After the first GitHub Actions run, the Maven wrapper executable bit was
+  corrected, embedded Tomcat was upgraded to 11.0.29, and the runtime Alpine
+  packages were upgraded during the image build. The local verification run
+  passed all 73 tests and regenerated the third-party license inventory.
+- Scorecard's private-repository permissions were expanded. Since GitHub
+  Advanced Security is not enabled for this private repository, CodeQL is
+  configured to retain its SARIF output as a 14-day workflow artifact rather
+  than attempt a code-scanning upload.
 - The CycloneDX Maven SBOM was generated. It describes the Maven dependency
   graph; it is not an inventory of every operating-system package in the
   container base image.
@@ -20,12 +28,20 @@ owner actions that cannot be completed from the working tree.
 - `docker build --tag gamunu-gateway:oss-readiness .` completed. Inspection
   confirmed runtime user `10001:10001` and the presence of `LICENSE`, `NOTICE`,
   and `THIRD_PARTY_LICENSES.md` in `/app/licenses/`.
-- All ten GitHub YAML files parsed without duplicate keys. All 20 workflow
+- All ten GitHub YAML files parsed without duplicate keys. All 21 workflow
   action references use full commit SHAs.
 - Local Markdown links were checked and no missing relative targets were
   found.
-- No commit, push, pull request, production credential, live-provider test,
-  or GitHub Actions run was performed.
+- A push triggered GitHub Actions run `46585284196`; its initial failures
+  identified the wrapper mode and container vulnerabilities. The Scorecard
+  run `46585284186` was denied commit-history access, and CodeQL analysis
+  completed but its upload was rejected because Advanced Security is not
+  enabled. The first remediation CI run passed the Maven tests and mocked
+  provider test but found CVE-2026-133325 in Tomcat 11.0.29. Grype lists
+  11.0.30 as fixed, but that stable artifact was not available from Maven
+  Central when checked on 2026-12-01; do not claim the container scan is
+  clean until a released fixed version is available and verified.
+- No production credential, live-provider test, or pull request was used.
 
 ## Not verified
 
@@ -34,10 +50,10 @@ owner actions that cannot be completed from the working tree.
   substitute for that independent check.
 - No clean-machine Compose installation, live-provider chat, or Docker Hub
   pull was performed.
-- The CodeQL, dependency-review, Scorecard, container-scan, secret-scan, and
-  release-signing workflows have not run on GitHub. This repository is private
-  today; CodeQL and Scorecard reporting may require public visibility or
-  GitHub Advanced Security.
+- The remediated Scorecard, CodeQL artifact, and container-scan workflows
+  have not yet been verified by a subsequent GitHub Actions run. CodeQL
+  results are not uploaded to GitHub code scanning while Advanced Security
+  is unavailable.
 - No two-replica chaos test, audit verification after pod termination, or k6
   p50/p99 benchmark was performed.
 - `actionlint` was not run; YAML syntax and duplicate keys were checked with
@@ -59,10 +75,10 @@ owner actions that cannot be completed from the working tree.
    identity, and release destinations. Add and test the required Docker Hub
    repository secrets only after those are approved.
 4. Enable private vulnerability reporting and configure the `main` branch
-   ruleset. Require the CI, DCO, dependency, secret-scan, and CodeQL checks
-   that are available for the selected repository visibility; retain or
-   create the `bug` and `enhancement` labels used by the issue forms; disable
-   automatic merging.
+   ruleset. Require CI, DCO, dependency, secret-scan, and container-scan
+   checks; require CodeQL upload only if GitHub Advanced Security is enabled.
+   Retain or create the `bug` and `enhancement` labels used by the issue forms;
+   disable automatic merging.
 5. Review the selected EPL-2.0 dependency alternatives in
    `src/license/override-THIRD-PARTY.properties` and ratify the open-source
    model and sponsorship status.
