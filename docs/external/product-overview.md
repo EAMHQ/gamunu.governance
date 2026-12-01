@@ -57,8 +57,8 @@ that the installer connects.
 | Prompt data checks | Detect selected credential and personal-data patterns; block or redact supported patterns. | Applied during chat and MCP processing. |
 | AI inventory | See models registered or discovered for a tenant. | `/api/v1/inventory/**` |
 | Model factsheets and lifecycle | Inspect model details or, with reviewer permission, change its lifecycle. | `/api/v1/inventory/**` |
-| MCP tool governance | Filter available tools, check tool policy, and forward permitted calls. | `POST /v1/mcp/proxy` |
-| Human approval records | Pause configured high-risk MCP actions and save a reviewer decision. | `/api/v1/mcp/approvals/**` |
+| MCP tool governance | Filter tools, validate arguments against approved schemas, and forward permitted calls. | `POST /v1/mcp/proxy` |
+| Human approval and execution | Pause configured high-risk MCP actions; a reviewer can approve/reject, and approval submits the saved action to the MCP server. | `/api/v1/mcp/approvals/**` |
 | Chatbot controls | With reviewer permission, activate, throttle, reroute, or stop a policy. | `POST /api/v1/control/chatbots/state` |
 | Compliance and risk views | Review evidence summaries, model risks, and drift/fairness alerts. | `/api/v1/compliance/**` |
 | Audit verification | Check the stored hash links for a tenant's audit records. | `GET /api/v1/audit/verify/{tenantId}` |
@@ -107,13 +107,13 @@ Read these before planning a production rollout:
   conclusion.
 - Sensitive-data checks use selected patterns; they are not a complete DLP
   system.
-- MCP approval stores an approved/rejected decision but does not execute or
-  replay the original tool call.
+- An approved MCP action executes once. If the gateway cannot confirm the
+  result, it records `EXECUTION_UNKNOWN` and does not retry automatically.
 - Some counters and caches are local to one running gateway process.
-- Automatic upstream fallback and a separate sidecar runtime are not
-  implemented in the current request path.
-- The license code can read/report status, but commercial entitlements are
-  not enforced in the current release. See the [license setup guide](./license-setup.md).
+- Chat can use a configured fallback provider after a network error, HTTP 429,
+  or HTTP 5xx. A separate sidecar runtime is not implemented.
+- License features gate selected APIs, but seat, tenant-count, deployment-mode,
+  and licensed RPM limits are not enforced. See the [license setup guide](./license-setup.md).
 
 ## Where to go next
 

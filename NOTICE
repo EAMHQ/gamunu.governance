@@ -1,0 +1,11 @@
+gamunu.governance
+
+gamunu.governance is maintained by Enterprise Agent Management. Copyright in
+contributions remains with their respective holders.
+
+The Maven Wrapper scripts in this repository are from Apache Maven and are
+licensed under the Apache License, Version 2.0. Runtime and build dependencies
+are third-party works; see THIRD_PARTY_LICENSES.md and the generated CycloneDX
+SBOM for their names and license metadata.
+
+TODO(owner): confirm the appropriate copyright and legal-entity notices.

@@ -40,10 +40,10 @@ The verified JWT may provide these claims used by the application:
 | --- | --- |
 | `sub` | Authenticated subject identity. |
 | `email` or `preferred_username` | Corporate email/domain checks and owner identity. |
-| `gamunu_tenant` | Tenant context for policy and tenant-scoped APIs. |
+| `gamunu_tenant` | Trusted JWT claim for tenant context. Its value must match the database `tenants.tenant_id`; `tenant_id` is not the JWT claim name. |
 | `department` | Department access check. |
 | `clearance` | `PUBLIC`, `INTERNAL`, `CONFIDENTIAL`, or `RESTRICTED` authorization comparisons. |
-| `client_surface` | Such as `BROWSER` or `AGENT_MCP`; the MCP proxy sets its route surface to `AGENT_MCP` so a token claim cannot mislabel an MCP call. |
+| `client_surface` | One of `BROWSER`, `DESKTOP`, `MOBILE`, `AGENT_MCP`, or `UNKNOWN`; the MCP proxy sets its route surface to `AGENT_MCP`, so a token claim cannot mislabel an MCP call. |
 | `msp_org_id` | Optional MSP parent check. |
 | `roles` / `role` | Governance reviewer/admin permissions and trusted telemetry-ingestor permission. |
 
@@ -138,10 +138,9 @@ is `text/event-stream`; clients must consume `data:` events until `[DONE]`.
 5. It streams or returns the provider response and queues a completion event
    for audit/telemetry.
 
-If `GAMUNU_UPSTREAM_API_KEY` is configured, the gateway uses that provider
-credential. Otherwise, the current proxy may forward the incoming
-`Authorization` header upstream. Decide which credential flow is acceptable
-before deployment.
+The gateway requires `GAMUNU_UPSTREAM_API_KEY` and uses it for the primary
+provider. It never forwards the caller's OIDC access token. A configured
+fallback requires a distinct `GAMUNU_UPSTREAM_FALLBACK_API_KEY`.
 
 **Responses and errors**
 
@@ -158,9 +157,10 @@ before deployment.
 
 The governance and audit context uses the verified JWT tenant and subject. The
 request body's `user` is forwarded as provider payload data, not caller
-identity. A mismatched `X-Gamunu-Tenant` returns 403. The standard non-stream
-response redaction path has limitations; verify the exact provider response
-shape and redaction behavior before relying on it for sensitive output.
+identity. A mismatched `X-Gamunu-Tenant` returns 403. Standard non-stream
+responses redact supported patterns in message `content`, `text`, `refusal`,
+and tool-call `arguments`; unknown response shapes and unrecognized sensitive
+patterns may pass through.
 
 ## 4. MCP proxy and approval flow
 
@@ -210,8 +210,9 @@ upstream response fails rather than selecting a client-provided destination.
 
 The arguments must be a JSON object if supplied. The gateway checks the
 caller's tenant identity and department, a cached tenant/server/tool rule,
-per-tool caller clearance and autonomous-agent permission, a small set of
-destructive SQL/shell patterns, and critical-secret patterns. It applies a
+per-tool caller clearance and autonomous-agent permission, the tool's
+administrator-approved JSON Schema, a small set of destructive SQL/shell
+patterns, and critical-secret patterns. It applies a
 maximum of 10 tool calls per session/subject in a 15-minute window. Allowed
 calls are sent to the configured server; incoming user JWTs are not forwarded,
 though a configured per-server bearer credential can be used.
@@ -250,29 +251,43 @@ approval created by a tool call.
 
 Allowed values are `APPROVED` and `REJECTED` (case-insensitive). The caller must
 be authenticated and hold governance reviewer/admin authority; the update is
-restricted to the caller's tenant and a row still in `PENDING`.
+restricted to the caller's tenant and a row still in `PENDING`. The MCP
+governance license feature must also be enabled.
 
-**Success response**
+For `REJECTED`, the gateway records the rejection and returns:
 
 ```json
 {
   "approvalId": "00000000-0000-0000-0000-000000000000",
-  "status": "APPROVED",
+  "status": "REJECTED",
   "reviewedBy": "reviewer@example.com"
 }
 ```
 
-Invalid UUID/decision returns 400, an absent/non-pending/other-tenant approval
-returns 404, a missing caller returns 401, and a caller without reviewer
-authority returns 403. Recording approval does **not** replay or execute the
-pending tool call. Use it as a decision record only.
+For `APPROVED`, the gateway durably records the authorization, moves the
+approval to `EXECUTING`, and submits the stored tool name and sanitized
+arguments to the configured MCP server. On a successful MCP HTTP response, the
+upstream JSON-RPC response is returned and the stored status becomes
+`EXECUTED`; a non-2xx upstream response is returned and the status becomes
+`EXECUTION_FAILED`.
+
+If the gateway cannot determine whether the MCP server performed an action,
+the response has HTTP 502 and status `EXECUTION_UNKNOWN`. The gateway does not
+retry that action. Check the MCP server before taking any further action. If
+the action may have run but audit confirmation failed, the endpoint returns
+HTTP 503 and marks the result unknown when possible.
+
+Invalid UUID/decision returns 400, a missing/other-tenant/non-pending approval
+returns 404, a race to claim an approval returns 409, a missing caller returns
+401, and a caller without reviewer authority or the required license feature
+returns 403.
 
 ## 5. Chatbot control
 
 ### `POST /api/v1/control/chatbots/state`
 
-**Useful when:** An operator needs to set a policy to `ACTIVE`, `THROTTLED`,
-`REROUTE`, or `KILLED`.
+**Useful when:** An operator needs to set a policy to `ACTIVE`, `REROUTE`, or
+`KILLED`. `THROTTLED` is a legacy state and does not apply a lower RPM limit.
 
 **Request**
 
@@ -289,7 +304,8 @@ Fields:
 
 - `tenantId`: tenant whose policy row is updated.
 - `policyName`: exact existing policy name.
-- `state`: `ACTIVE`, `THROTTLED`, `REROUTE`, or `KILLED`.
+- `state`: `ACTIVE`, `THROTTLED`, `REROUTE`, or `KILLED`. `THROTTLED` uses the
+  same configured per-user RPM limit; it does not lower that limit.
 - `rerouteModel`: optional target model, meaningful for `REROUTE`.
 
 On success the route returns `status: UPDATED`, the supplied tenant/policy,
@@ -419,6 +435,10 @@ Each mapping includes a framework, control ID/title, `PASS` or
 `ATTENTION_REQUIRED`, and a summary of the evidence. The result is a heuristic
 aggregation of current database/cache values. It is not a certification, audit
 opinion, or proof of compliance with a framework.
+
+If a request cannot confirm its required durable audit append, the gateway
+returns `503` with error code `audit_unavailable` and `Retry-After: 1` before
+the operation proceeds where possible.
 
 ### `GET /api/v1/compliance/risk-register`
 

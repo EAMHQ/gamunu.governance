@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.audit;
 
 import java.nio.charset.StandardCharsets;
@@ -12,9 +13,13 @@ public final class CryptoUtils {
     private CryptoUtils() {}
 
     public static String sha256Hex(String input) {
+        return sha256Hex(input.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public static String sha256Hex(byte[] input) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] hash = digest.digest(input.getBytes(StandardCharsets.UTF_8));
+            byte[] hash = digest.digest(input);
             return HexFormat.of().formatHex(hash);
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 unavailable in JVM", e);
@@ -37,7 +42,13 @@ public final class CryptoUtils {
             Signature sig = Signature.getInstance("Ed25519");
             sig.initVerify(publicKey);
             sig.update(data.getBytes(StandardCharsets.UTF_8));
-            return sig.verify(Base64.getDecoder().decode(base64Signature));
+            byte[] decodedSignature;
+            try {
+                decodedSignature = Base64.getDecoder().decode(base64Signature);
+            } catch (IllegalArgumentException standardEncodingFailure) {
+                decodedSignature = Base64.getUrlDecoder().decode(base64Signature);
+            }
+            return sig.verify(decodedSignature);
         } catch (Exception e) {
             return false;
         }

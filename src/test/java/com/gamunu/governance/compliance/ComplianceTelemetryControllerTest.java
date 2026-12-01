@@ -1,8 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.compliance;
 
 import com.gamunu.governance.identity.VerifiedCallerIdentity;
 import com.gamunu.governance.identity.VerifiedCallerIdentity.CallerClaims;
 import com.gamunu.governance.identity.VerifiedCallerIdentity.ClientSurface;
+import com.gamunu.governance.licensing.OfflineLicenseManager;
 import com.gamunu.governance.resilience.TenantPolicyCache.ClearanceLevel;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -18,12 +20,14 @@ class ComplianceTelemetryControllerTest {
     private final JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
     private final VerifiedCallerIdentity callerIdentity = mock(VerifiedCallerIdentity.class);
     private final FairnessAndDriftMonitorService monitorService = mock(FairnessAndDriftMonitorService.class);
+    private final OfflineLicenseManager licenseManager = mock(OfflineLicenseManager.class);
     private final ComplianceTelemetryController controller =
-            new ComplianceTelemetryController(jdbcTemplate, callerIdentity, monitorService);
+            new ComplianceTelemetryController(jdbcTemplate, callerIdentity, monitorService, licenseManager);
 
     @BeforeEach
     void setUpCaller() {
         when(callerIdentity.currentCaller("BROWSER")).thenReturn(Optional.of(caller("tenant-a")));
+        when(licenseManager.isFeatureEnabled("DRIFT_AND_BIAS_MONITOR")).thenReturn(true);
     }
 
     @Test

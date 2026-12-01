@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.mcp;
 
 import com.gamunu.governance.identity.VerifiedCallerIdentity.CallerClaims;

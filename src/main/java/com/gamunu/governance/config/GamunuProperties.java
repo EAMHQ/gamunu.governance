@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.ConstructorBinding;
 
 import java.util.Map;
 
@@ -22,8 +24,22 @@ public record GamunuProperties(
             String fallbackBaseUrl,
             String defaultApiKey,
             int connectTimeoutMs,
-            int readTimeoutMs
-    ) {}
+            int readTimeoutMs,
+            String fallbackApiKey
+    ) {
+        @ConstructorBinding
+        public UpstreamConfig {}
+
+        public UpstreamConfig(
+                String baseUrl,
+                String fallbackBaseUrl,
+                String defaultApiKey,
+                int connectTimeoutMs,
+                int readTimeoutMs
+        ) {
+            this(baseUrl, fallbackBaseUrl, defaultApiKey, connectTimeoutMs, readTimeoutMs, "");
+        }
+    }
 
     public record McpConfig(
             Map<String, McpServerConfig> servers,

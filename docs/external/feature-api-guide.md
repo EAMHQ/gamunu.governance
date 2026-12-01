@@ -45,7 +45,7 @@ In production, get the token from your organization's identity provider.
 | Acknowledge alert | `POST /api/v1/compliance/alerts/{alertId}/acknowledge` | Governance reviewer |
 | Ingest telemetry sample | `POST /api/v1/compliance/telemetry/evaluate` | Trusted telemetry ingestor |
 | Verify audit chain | `GET /api/v1/audit/verify/{tenantId}` | Governance reviewer / auditor |
-| Download support bundle | `GET /api/v1/ops/support-bundle` | Authenticated operator |
+| Download support bundle | `GET /api/v1/ops/support-bundle` | Governance reviewer with the support-bundle license feature |
 
 ## 3. Check health
 
@@ -89,9 +89,12 @@ configured AI provider.
 - A provider outage or missing provider credential can result in HTTP 502.
 - Set `stream` to `true` for server-sent events.
 
-The gateway may redact some detected personal-data patterns. Selected
-credential patterns are blocked. This is not a guarantee that every kind of
-sensitive data will be found.
+For non-streaming OpenAI-compatible responses, the gateway redacts supported
+patterns in message `content`, `text`, `refusal`, and tool-call `arguments`.
+Streaming responses redact the corresponding text fields as chunks arrive.
+These checks use known patterns, not a complete DLP classifier, and unknown
+provider-specific response shapes may pass through unchanged. Validate with
+the provider and payload shapes your application uses.
 
 ## 5. Look at AI models
 
@@ -176,9 +179,10 @@ To call a tool:
 }
 ```
 
-The gateway checks tenant tool policy, caller clearance, and selected
-argument patterns. It filters tools that the caller cannot see. A server must
-be configured and reachable for discovery and permitted calls to work.
+The gateway checks tenant tool policy, caller clearance, an administrator-
+approved JSON Schema, and selected argument patterns. It filters tools that
+the caller cannot see. A server must be configured and reachable for discovery
+and permitted calls to work. Tool policies without an input schema are denied.
 
 ### High-risk tool review
 
@@ -195,8 +199,11 @@ with:
 { "decision": "APPROVED" }
 ```
 
-The API records the decision. It does **not** execute or replay the original
-tool call. A separate application workflow would be needed for execution.
+When approved, the gateway sends the stored, sanitized tool name and arguments
+to the configured MCP server. The upstream response is returned. A timeout or
+connection failure can leave the result `EXECUTION_UNKNOWN`; in that case, the
+gateway does not retry automatically. Check the MCP server before retrying or
+manually repeating the action.
 
 ## 7. Control a chatbot policy (reviewer only)
 
@@ -216,10 +223,11 @@ Example:
 }
 ```
 
-Allowed states are `ACTIVE`, `THROTTLED`, `REROUTE`, and `KILLED`. `REROUTE`
-also needs a `rerouteModel`. This API changes database state and requires a
-reviewer role. Test it only on a disposable test tenant; a `KILLED` state
-denies requests governed by that policy.
+Use `ACTIVE`, `REROUTE`, or `KILLED`. `REROUTE` also needs a `rerouteModel`.
+This API changes database state and requires a reviewer role. Test it only on
+a disposable test tenant; a `KILLED` state denies requests governed by that
+policy. The legacy `THROTTLED` state does not lower the rate by itself and is
+not presented as a separate throttling feature.
 
 ## 8. Compliance, risk, and alerts
 
@@ -297,13 +305,14 @@ The response is a ZIP file with selected diagnostics. In Postman choose
 **Send and Download**. The endpoint requires authentication. Inspect the
 archive before sharing it with support.
 
-## 10. License: does it turn on these APIs?
+## 10. License: which APIs are feature-gated?
 
-No. In the current release, the license manager can report a status, but the
-API routes are not gated by licensed feature names or seat count. API access
-uses authentication, tenant policies, and endpoint roles instead.
+Yes, selected APIs check signed license feature claims: MCP governance,
+inventory, compliance, and support-bundle routes. The checks do not cover
+every API. Seat count, tenant count, deployment mode, edition, and licensed
+RPM limits are not enforced. API authentication, tenant scope, and endpoint
+roles remain required independently of the license.
 
 See the separate [license setup guide](./license-setup.md) for the token
-fields, configuration names, safe limitations, and the work required before
-license enforcement can be promised.
+fields, configuration names, and current enforcement limits.
 

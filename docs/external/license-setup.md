@@ -6,18 +6,20 @@ is an example only; it has not received a real license.
 
 ## 1. The important answer first
 
-The current repository contains code that can **read and verify** a signed
-offline license token and show a license status in the support bundle. It does
-not currently have a safe, supported commercial license-issuing workflow, and
-license feature/seat limits are not connected to the main API authorization
-paths.
+The gateway verifies signed offline license tokens and uses their feature
+claims to gate selected API features. The license does not disable core
+chat/audit traffic during the 14-day grace period. Seat-count, tenant-count,
+deployment-mode, and licensed requests-per-minute limits are not enforced.
+Enterprise Agent Management issues customer licenses; customers must not sign
+their own.
 
 That means:
 
 - Do not create a customer license with the checked-in sample generator.
 - Do not promise that `maxSeats` limits the number of users.
-- Do not promise that feature names disable or enable the related APIs.
-- Do not treat license status as proof that an entitlement is enforced.
+- Do not assume a feature is licensed just because a client can authenticate.
+- Do not treat stored seat, tenant, deployment-mode, or RPM claims as
+  enforced technical limits.
 - Do not put a fake or hand-edited token in a real deployment.
 
 If your commercial agreement includes a license, ask Enterprise Agent
@@ -41,13 +43,15 @@ The decoded payload is expected to contain fields similar to:
   "keyId": "v1",
   "customerName": "Northstar Analytics Ltd.",
   "maxSeats": 25,
-  "enabledFeatures": ["CORE_PROXY", "AUDIT_CHAIN"],
+  "features": ["CORE_PROXY", "AUDIT_CHAIN", "MCP_AGENT_CONTROL"],
   "expiresAt": "2027-12-31T23:59:59Z"
 }
 ```
 
-**This is only a readable example of the expected data shape. It is not a
-working license.** A real token requires a valid Ed25519 signature from the
+The current verifier accepts `features`; it also reads the earlier
+`enabledFeatures` field for backwards compatibility. **This is only a readable
+example of the expected data shape. It is not a working license.** A real
+token requires a valid Ed25519 signature from the
 matching vendor private key. The private key must never be given to a customer
 or placed in the application image.
 
@@ -62,8 +66,9 @@ startup:
 3. It checks the PostgreSQL `license_revocations` table for that license ID.
 4. It reports `VALID`, `GRACE_PERIOD`, `REVOKED`, or `INVALID_SIGNATURE`
    according to the token and checks.
-5. The support-bundle API includes the current `licenseState` in its
-   sanitized diagnostics JSON.
+5. License evaluation is recorded in application logs and, when the license
+   includes the corresponding feature and the caller is a reviewer, in the
+   sanitized support-bundle diagnostics JSON.
 
 The current code has no dedicated license status endpoint. The support bundle
 is a ZIP download, not a license management console. Treat it as sensitive
@@ -72,16 +77,21 @@ Management support.
 
 ## 4. Where the license connects to the product
 
-The license manager has a method named `isFeatureEnabled`, but the current
-request controllers and policy engine do not use it to authorize product
-features. The support bundle reads the license state for reporting; the
-license is not currently a switch that blocks API routes.
+The gateway checks these feature claims before serving the matching APIs:
 
-For example, adding `"MCP_GOVERNANCE"` to an example feature list does not
-currently change whether `POST /v1/mcp/proxy` is accessible. Access instead
-depends on normal authentication, tenant policy, tool rules, and caller
-clearance. Similarly, `maxSeats` is stored in the license status but no
-runtime path counts seats and blocks users at that number.
+- `MCP_AGENT_CONTROL` (or legacy `MCP_GOVERNANCE`): MCP proxy and approval API.
+- `SHADOW_AI_INVENTORY`: inventory, factsheets, and lifecycle APIs.
+- `DRIFT_AND_BIAS_MONITOR`: alert and telemetry APIs.
+- `REGULATORY_COMPLIANCE_MAPPER`: compliance posture and risk-register APIs.
+- `AIRGAPPED_SUPPORT_BUNDLE`: sanitized support-bundle download.
+
+The local evaluation mode enables these features for development. A
+commercial license missing a required feature receives HTTP 403 for the
+corresponding API even when the caller has the correct role. Normal identity,
+tenant, and reviewer-role checks still apply.
+
+Limits such as `maxSeats` are stored as claims but are not used to count users
+or block requests. Do not use the reported limits as technical enforcement.
 
 ## 5. Safe configuration after a real license is supported
 
@@ -127,8 +137,8 @@ For a real installation today, Northstar Analytics Ltd. should:
    [configuration guide](./configuration-guide.md).
 3. Leave both license settings unset unless Enterprise Agent Management has
    supplied a verified token and public key through an approved process.
-4. Treat the runtime as evaluation/unlicensed status from a licensing
-   perspective; do not interpret this as an API feature restriction.
+4. Treat the runtime as evaluation mode; its development feature set is
+   enabled for testing and is not a commercial license.
 5. Confirm commercial entitlements with Enterprise Agent Management before
    making purchasing, support, or compliance decisions based on a license.
 
@@ -146,8 +156,8 @@ Enterprise Agent Management to confirm in writing:
   verification key.
 - How renewals, expiration, and revocation are handled for your deployment.
 
-Until those details are confirmed for your release, treat licensing as
-informational status only. The gateway's API access is controlled by
-authentication, tenant policies, and endpoint roles—not by the license
-feature list.
+Until those details are confirmed for your release, do not interpret a
+reported seat, tenant, or RPM limit as enforced. Selected API feature access
+is controlled by both the signed license feature list and the usual
+authentication, tenant policies, and endpoint roles.
 
