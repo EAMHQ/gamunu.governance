@@ -22,8 +22,8 @@ RUN mvn clean package -DskipTests -B
 # ==============================================================================
 FROM eclipse-temurin:21-jre-alpine AS runtime
 
-# Install curl solely for container healthchecks, then clear package cache
-RUN apk add --no-cache curl && rm -rf /var/cache/apk/*
+# Apply Alpine security updates, then install curl solely for healthchecks.
+RUN apk upgrade --no-cache && apk add --no-cache curl
 
 # Create dedicated non-root system user & group (UID 10001)
 RUN addgroup -g 10001 -S gamunu && \
