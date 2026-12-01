@@ -1,4 +1,4 @@
-# Gamunu Governance: Product Architecture
+# gamunu.governance: product architecture
 
 This document describes the implementation currently present in this repository. It is an architecture and file guide, not a claim that every capability described in planning material is fully wired into every runtime path.
 
@@ -113,7 +113,7 @@ Key details:
 2. The injected `PolicyEvaluator` is the primary `SelfHealingPolicyEngine`, rather than the baseline fallback lambda in `DefaultGovernanceHooks`. It reads authenticated JWT claims, resolves tenant and model policy from `TenantPolicyCache`, checks caller and model controls, and mutates the payload when a policy reroutes a model.
 3. `InboundPromptSanitizer` examines string message content. Critical cloud/API credentials cause a denial; other detected PII is replaced when the resolved policy enables redaction.
 4. Upstream calls use `HttpClient`. A configured default upstream key takes precedence; otherwise, the proxy may use the incoming authorization header. The configured upstream URL is `base-url` plus `/v1/chat/completions`.
-5. For streamed responses, `SlidingWindowStreamRedactor` inspects JSON event payloads and holds a 48-character tail across chunks before emitting. For non-streaming responses, the same interceptor interface is called on the response body.
+5. For streamed responses, `SlidingWindowStreamRedactor` inspects supported JSON event payloads and holds a 48-character tail across chunks before emitting. For standard JSON responses, it inspects string `message.content` and text parts in `message.content` arrays. Unsupported response shapes are passed through with a warning to preserve provider compatibility.
 6. `AsyncGovernanceEventSink` queues completion events to a bounded in-memory queue, then delegates to `HashChainedAuditSink` on a virtual-thread worker. Queue saturation increments a dropped-event counter and logs a warning rather than blocking the request.
 
 The context passed by `ChatProxyController` uses the verified JWT tenant and subject. An optional `X-Gamunu-Tenant` header must match the verified tenant or the request is rejected; the request body's `user` is provider payload data, not caller identity.
@@ -206,7 +206,7 @@ flowchart LR
     Reports --> Verify
 ```
 
-Audit rows are keyed by tenant and sequence number. Each record links to the previous hash; the sink signs the first and each 100th record with Ed25519. The database migration installs a trigger preventing audit-row updates and deletes. The verification API recomputes the SHA-256 chain and checks sequence continuity and `prev_hash` links; it does not verify stored Ed25519 checkpoint signatures.
+Audit rows are keyed by tenant and sequence number. Each record links to the previous hash; the sink signs the first and each 100th record with Ed25519. The database migration installs a trigger preventing audit-row updates and deletes. The verification API recomputes the SHA-256 chain, checks sequence continuity and `prev_hash` links, and verifies checkpoint signatures using the configured public key. If the matching verification key is unavailable, signed checkpoints fail verification.
 
 The audit sink updates matching AI asset aggregate telemetry and records a live observation for the drift monitor. The monitor batches in-memory counters and runs every ten seconds to compare latency/refusal observations with stored baselines and create alerts. The compliance mapper combines tenant configuration, policy/tool counts, audit-chain verification, inventory lifecycle, and unacknowledged alerts into a summary and risk register.
 
@@ -225,7 +225,7 @@ The audit sink updates matching AI asset aggregate telemetry and records a live 
 | `/api/v1/dev/token` | `DevTokenController` | Local guided-mode token minting; controller is conditional on guided mode. |
 | `/actuator/**` | Spring Boot Actuator | Health and management endpoints as configured in `application.yml`. |
 
-`SecurityConfig` permits `/swagger-ui/**`, `/v3/api-docs/**`, and `/actuator/health/**` without authentication, and requires authentication for other requests. `/api/v1/dev/**` is permitted only when guided mode is enabled with the `dev` profile and the server binds to loopback. The current `application.yml` property default is guided mode on, so production deployments must explicitly set it to `false` and configure OIDC. `application-dev.yml` is for loopback-only local development. Approval decisions, chatbot controls, asset lifecycle changes, and alert acknowledgement require reviewer/admin authority; telemetry ingestion requires a trusted telemetry-ingestor authority.
+`SecurityConfig` permits `/swagger-ui/**`, `/v3/api-docs/**`, and `/actuator/health/**` without authentication, and requires authentication for other requests. The current Maven dependencies do not include an OpenAPI/Swagger implementation, so the permitted documentation paths do not by themselves mean API documentation is served there. `/api/v1/dev/**` is permitted only when guided mode is enabled with the `dev` profile and the server binds to loopback. The current `application.yml` property default is guided mode on, so production deployments must explicitly set it to `false` and configure OIDC. `application-dev.yml` is for loopback-only local development. Approval decisions, chatbot controls, asset lifecycle changes, and alert acknowledgement require reviewer/admin authority; telemetry ingestion requires a trusted telemetry-ingestor authority.
 
 ## 6. Database map and migration order
 
@@ -237,6 +237,7 @@ Flyway applies `src/main/resources/db/migration` on startup. PostgreSQL is the s
 | `V2__identity_and_msp_tenants.sql` | Tenant MSP/domain/department fields; policy clearance and autonomous-agent fields. | `TenantPolicyCache`, `HardTenantAndAbacGuard`. |
 | `V3__audit_chain_and_licensing.sql` | Tenant audit mode; `audit_events`, append-only trigger, indexes; `license_revocations`. | `HashChainedAuditSink`, `AuditChainVerifier`, `OfflineLicenseManager`. |
 | `V4__mcp_agent_governance.sql` | `mcp_tool_policies`, `agent_action_approvals`, initial tool rules. | `McpAgentGuardrailService`, `McpGovernanceController`. |
+| `V7__mcp_autonomous_agent_control.sql` | Per-tool `allow_autonomous_agents` setting; defaults to `TRUE` to preserve existing behavior. | `McpAgentGuardrailService`. |
 | `V5__ai_inventory_and_factsheets.sql` | `ai_assets`, tenant model-enforcement flag, initial production asset. | `AiInventoryService`, lifecycle gate, audit telemetry, inventory APIs. |
 | `V6__compliance_and_drift_metrics.sql` | `telemetry_baselines`, `drift_and_bias_alerts`, initial baseline. | `FairnessAndDriftMonitorService`, compliance APIs. |
 
@@ -268,7 +269,7 @@ The data-access code uses parameterized SQL with `JdbcTemplate`; there are no en
 | --- | --- |
 | `src/main/java/com/gamunu/governance/identity/SecurityConfig.java` | Stateless JWT security filter chain and guided-mode HMAC vs production issuer-based JWT decoder. |
 | `src/main/java/com/gamunu/governance/identity/VerifiedCallerIdentity.java` | Extracts tenant, subject, email, department, clearance, client surface, and MSP claims from the authenticated JWT; also checks reviewer roles. |
-| `src/main/java/com/gamunu/governance/identity/HardTenantAndAbacGuard.java` | Applies MSP parent, consumer identity/domain, department, clearance, and MCP-surface restrictions to a resolved tenant/policy. |
+| `src/main/java/com/gamunu/governance/identity/HardTenantAndAbacGuard.java` | Applies MSP parent, consumer identity/domain, and department restrictions to chat and MCP callers; chat policy evaluation also applies clearance and agent-surface restrictions. MCP tool rules separately control agent-surface permission and required clearance. |
 | `src/main/java/com/gamunu/governance/identity/DevTokenController.java` | Guided-mode-only local developer JWT endpoint. |
 | `src/main/java/com/gamunu/governance/identity/GuidedSetupSigningKey.java` | Creates the process-local random HMAC key shared by the dev-token issuer and guided-mode JWT decoder; it is not a production signing key. |
 
@@ -303,11 +304,11 @@ The data-access code uses parameterized SQL with `JdbcTemplate`; there are no en
 
 | File | Responsibility and connections |
 | --- | --- |
-| `src/main/java/com/gamunu/governance/inventory/AiInventoryService.java` | Scheduled asset cache, lifecycle gate, asynchronous discovery of unknown models, tenant asset listings, and factsheet generation. |
+| `src/main/java/com/gamunu/governance/inventory/AiInventoryService.java` | Scheduled asset cache, lifecycle gate, asynchronous discovery of unknown models, tenant asset listings, and operational-readiness factsheet generation with an explicit non-certification disclaimer. |
 | `src/main/java/com/gamunu/governance/inventory/AiInventoryController.java` | Tenant-scoped inventory/factsheet endpoints and reviewer-authorized lifecycle updates. |
 | `src/main/java/com/gamunu/governance/compliance/FairnessAndDriftMonitorService.java` | In-memory observations, scheduled baseline comparisons, and persisted drift/fairness alerts. |
 | `src/main/java/com/gamunu/governance/compliance/ComplianceTelemetryController.java` | Tenant alert listing/acknowledgement and telemetry sample submission. |
-| `src/main/java/com/gamunu/governance/compliance/RegulatoryComplianceMapperService.java` | Aggregates tenant state, audit verification, inventory, MCP policies, and alerts into mapped control evidence and a model risk register. |
+| `src/main/java/com/gamunu/governance/compliance/RegulatoryComplianceMapperService.java` | Aggregates tenant state, audit verification, inventory, MCP policies, and alerts into operational-readiness indicators and a model risk register; it does not determine legal compliance. |
 | `src/main/java/com/gamunu/governance/compliance/RegulatoryReportController.java` | Tenant-scoped posture and risk-register routes. |
 
 ### Licensing and tests
@@ -330,11 +331,11 @@ The data-access code uses parameterized SQL with `JdbcTemplate`; there are no en
 | `docker-compose.yml` | Starts a local PostgreSQL 16 container with a persistent named volume; it does not start the gateway. |
 | `Dockerfile` | Builds the app and SBOM in a Java 21 builder stage, then copies them into a non-root Java 21 runtime image. |
 | `deploy/kubernetes/gamunu-gateway.yaml` | Reference Kubernetes Secret, Deployment, and Service; requires production review and secret/config corrections before use. |
-| `scripts/build-and-sign.sh` | Builds an image, extracts its SBOM, and prints Cosign signing/attestation commands. |
-| `docs/external/developer-setup.md` | Local development, configuration, deployment, route, and troubleshooting instructions. |
-| `AGENT.md` | Engineering/shipping blueprint and stated architecture invariants; consult implementation when distinguishing stated intent from runtime wiring. |
-| `HELP.md` | Brief local authentication and MCP configuration notes. |
+| `scripts/build-and-sign.sh` | Builds an unsigned local image and extracts its SBOM; the version-tag release workflow publishes and signs releases. |
+| `docs/internal/local-source-development.md` | EAM contributor source development, testing, and troubleshooting instructions. |
+| `AGENT.md` | Contributor engineering notes and verified implementation limits. |
 | `.github/workflows/ci-cd.yml` | GitHub Actions validation and pull-request auto-merge workflow. |
+| `.github/workflows/release-container.yml` | Runs full verification with PostgreSQL, publishes version-tagged Docker Hub images, signs with GitHub OIDC/Cosign, and attests the CycloneDX SBOM. |
 | `.gitignore`, `.dockerignore`, `.gitattributes` | Git/build exclusions, Docker build-context exclusions, and text line-ending rules. |
 
 Generated `target/` classes, JARs, reports, and SBOM files are build outputs and are not source-of-truth implementation files.
@@ -347,9 +348,9 @@ Generated `target/` classes, JARs, reports, and SBOM files are build outputs and
 - **Policy extensions:** `DefaultGovernanceHooks` provides fallback implementations, while Spring's primary/concrete beans provide the runtime policy, redaction, and durable audit implementations.
 - **Configuration vs behavior:** A declared fallback upstream URL is not used by the current chat routing method. The configured deployment mode is consumed in diagnostics/startup logging, but the code does not select separate gateway/sidecar execution strategies.
 - **Security/deployment review:** The Kubernetes manifest is illustrative. Guided mode is enabled by the checked-in application default, so server deployments must set it deliberately to `false` and supply an issuer. Verify environment-variable names against Spring binding and review operational endpoints and secret injection before deployment.
-- **Data boundaries:** MCP approval and control-plane APIs use authenticated caller context, while each controller applies its own tenant/reviewer checks. Verify endpoint-level authorization against deployment requirements; the global security chain requires authentication but does not impose a universal reviewer role on every administrative route.
+- **Data boundaries:** Chat and MCP proxy requests apply tenant identity/domain and department checks; MCP calls additionally apply per-tool clearance. MCP approval and control-plane APIs use authenticated caller context and endpoint-specific reviewer checks. Verify endpoint-level authorization against deployment requirements; the global security chain requires authentication but does not impose a universal reviewer role on every administrative route.
 - **Serialization boundary:** The repository currently mixes Jackson package namespaces. The app entry point and chat DTO use `com.fasterxml.jackson`, while MCP, licensing, support-bundle, and stream-redaction code import `tools.jackson`. Treat this as a deliberate compatibility area to check when changing dependencies or serialization behavior.
-- **Response redaction shape:** `SlidingWindowStreamRedactor` reads `choices[0].delta.content`, which is the streamed-delta shape. The standard non-stream chat response commonly uses `choices[0].message.content`, and `ChatProxyController` does not call `onComplete` on the non-stream path. The current response interceptor therefore does not demonstrate effective non-stream content redaction.
+- **Response redaction limits:** Standard JSON response redaction supports `choices[].message.content` strings and text parts; streaming redaction supports `choices[0].delta.content`. Parsing failures and unsupported provider shapes are logged and passed through for compatibility. These controls are pattern-based, not comprehensive DLP.
 - **Approval lifecycle:** The MCP approval endpoint changes a pending row to `APPROVED` or `REJECTED`; no pending tool-call replay or execution-after-approval path is present in the current controller.
 
 ## 10. Build and runtime lifecycle

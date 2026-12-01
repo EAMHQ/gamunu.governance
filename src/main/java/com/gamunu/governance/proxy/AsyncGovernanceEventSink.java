@@ -17,8 +17,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
- * Decorator Pattern: Wraps the synchronous audit sink with a bounded Virtual-Thread queue
- * so disk/database/SIEM I/O adds 0 ms to user chatbot latency.
+ * Wraps the synchronous audit sink with a bounded virtual-thread queue so
+ * persistence I/O does not run on the request thread.
  */
 @Primary
 @Component

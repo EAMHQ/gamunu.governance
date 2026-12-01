@@ -69,6 +69,21 @@ class VerifiedCallerIdentityTest {
     }
 
     @Test
+    void enforcesServerSelectedSurfaceForMcpRequests() {
+        Jwt jwt = Jwt.withTokenValue("test-token")
+                .header("alg", "none")
+                .subject("agent-1")
+                .claim("gamunu_tenant", "tenant-a")
+                .claim("client_surface", "BROWSER")
+                .build();
+        SecurityContextHolder.getContext().setAuthentication(new JwtAuthenticationToken(jwt));
+
+        assertEquals(VerifiedCallerIdentity.ClientSurface.AGENT_MCP,
+                callerIdentity.currentCallerOnSurface(VerifiedCallerIdentity.ClientSurface.AGENT_MCP)
+                        .orElseThrow().surface());
+    }
+
+    @Test
     void recognizesTelemetryIngestorRole() {
         Jwt jwt = Jwt.withTokenValue("test-token")
                 .header("alg", "none")

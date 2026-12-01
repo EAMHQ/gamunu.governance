@@ -31,6 +31,29 @@ public class HardTenantAndAbacGuard {
             TenantProfile tenant,
             CompiledPolicy policy
     ) {
+        Optional<PolicyDecision.Deny> tenantIdentityViolation =
+                evaluateTenantIdentityAndDepartment(caller, tenant);
+        if (tenantIdentityViolation.isPresent()) {
+            return tenantIdentityViolation;
+        }
+
+        if (caller.clearance().ordinal() < policy.requiredClearance().ordinal()) {
+            return Optional.of(new PolicyDecision.Deny(403, "abac_insufficient_clearance",
+                    "Model route requires '" + policy.requiredClearance() + "' clearance; caller holds '" + caller.clearance() + "'."));
+        }
+
+        if (caller.surface() == ClientSurface.AGENT_MCP && !policy.allowAutonomousAgents()) {
+            return Optional.of(new PolicyDecision.Deny(403, "abac_agent_surface_blocked",
+                    "Autonomous MCP agents are disabled on this policy route."));
+        }
+
+        return Optional.empty();
+    }
+
+    public Optional<PolicyDecision.Deny> evaluateTenantIdentityAndDepartment(
+            CallerClaims caller,
+            TenantProfile tenant
+    ) {
         // 1. MSP Cross-Tenant Isolation Check
         if (tenant.mspParentId() != null && caller.mspOrgId() != null
                 && !tenant.mspParentId().equals(caller.mspOrgId())) {
@@ -61,21 +84,10 @@ public class HardTenantAndAbacGuard {
             }
         }
 
-        // 3. Claims-Based ABAC: Department & Clearance Level Check (In-Memory)
+        // 3. Claims-Based ABAC: Department check
         if (!tenant.allowedDepartments().contains(caller.department())) {
             return Optional.of(new PolicyDecision.Deny(403, "abac_department_denied",
                     "Department '" + caller.department() + "' is not authorized for AI access under tenant policy."));
-        }
-
-        if (caller.clearance().ordinal() < policy.requiredClearance().ordinal()) {
-            return Optional.of(new PolicyDecision.Deny(403, "abac_insufficient_clearance",
-                    "Model route requires '" + policy.requiredClearance() + "' clearance; caller holds '" + caller.clearance() + "'."));
-        }
-
-        // 4. Autonomous Agent Surface Guardrail (Prepares for Step 6 MCP Control)
-        if (caller.surface() == ClientSurface.AGENT_MCP && !policy.allowAutonomousAgents()) {
-            return Optional.of(new PolicyDecision.Deny(403, "abac_agent_surface_blocked",
-                    "Autonomous MCP agents are disabled on this policy route."));
         }
 
         return Optional.empty();

@@ -2,10 +2,14 @@ package com.gamunu.governance.mcp;
 
 import com.gamunu.governance.config.GamunuProperties;
 import com.gamunu.governance.config.GamunuProperties.McpServerConfig;
+import com.gamunu.governance.identity.HardTenantAndAbacGuard;
 import com.gamunu.governance.identity.VerifiedCallerIdentity;
 import com.gamunu.governance.identity.VerifiedCallerIdentity.CallerClaims;
+import com.gamunu.governance.proxy.spi.GovernanceContracts.PolicyDecision;
 import com.gamunu.governance.mcp.McpAgentGuardrailService.ToolCallVerdict;
 import com.gamunu.governance.proxy.spi.GovernanceContracts.GovernanceContext;
+import com.gamunu.governance.resilience.TenantPolicyCache;
+import com.gamunu.governance.resilience.TenantPolicyCache.TenantProfile;
 import com.gamunu.governance.proxy.spi.GovernanceContracts.GovernanceEventSink;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,6 +44,8 @@ public class McpGovernanceController {
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
+    private final TenantPolicyCache policyCache;
+    private final HardTenantAndAbacGuard abacGuard;
 
     public McpGovernanceController(
             GamunuProperties props,
@@ -47,7 +53,9 @@ public class McpGovernanceController {
             McpAgentGuardrailService mcpGuard,
             GovernanceEventSink auditSink,
             JdbcTemplate jdbcTemplate,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            TenantPolicyCache policyCache,
+            HardTenantAndAbacGuard abacGuard
     ) {
         this.props = props;
         this.callerIdentity = callerIdentity;
@@ -55,6 +63,8 @@ public class McpGovernanceController {
         this.auditSink = auditSink;
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
+        this.policyCache = policyCache;
+        this.abacGuard = abacGuard;
         int connectTimeoutMs = props.mcp() != null ? props.mcp().connectTimeoutMs() : 3_000;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofMillis(connectTimeoutMs))
@@ -74,11 +84,17 @@ public class McpGovernanceController {
         long start = System.nanoTime();
         String traceId = UUID.randomUUID().toString();
 
-        Optional<CallerClaims> callerOpt = callerIdentity.currentCaller("AGENT_MCP");
+        Optional<CallerClaims> callerOpt =
+                callerIdentity.currentCallerOnSurface(VerifiedCallerIdentity.ClientSurface.AGENT_MCP);
         if (callerOpt.isEmpty()) {
             return ResponseEntity.status(401).body(jsonRpcError(null, -32001, "Valid OIDC Bearer token required."));
         }
         CallerClaims caller = callerOpt.get();
+
+        ResponseEntity<?> tenantAccessFailure = validateTenantAccess(caller);
+        if (tenantAccessFailure != null) {
+            return tenantAccessFailure;
+        }
 
         JsonNode rpc;
         try {
@@ -146,6 +162,23 @@ public class McpGovernanceController {
         }
 
         return ResponseEntity.badRequest().body(jsonRpcError(rpcId, -32601, "Unsupported MCP JSON-RPC method: " + method));
+    }
+
+    private ResponseEntity<?> validateTenantAccess(CallerClaims caller) {
+        Optional<TenantProfile> tenant = policyCache.resolveTenant(caller.tenantId());
+        if (tenant.isEmpty()) {
+            return ResponseEntity.status(403).body(jsonRpcError(
+                    null, -32003, "Tenant is not active or is unavailable in the governance cache."));
+        }
+
+        Optional<PolicyDecision.Deny> denial =
+                abacGuard.evaluateTenantIdentityAndDepartment(caller, tenant.get());
+        if (denial.isPresent()) {
+            PolicyDecision.Deny denied = denial.get();
+            return ResponseEntity.status(denied.httpStatus()).body(
+                    jsonRpcError(null, -32003, denied.errorCode() + ": " + denied.userSafeMessage()));
+        }
+        return null;
     }
 
     /**

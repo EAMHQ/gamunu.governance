@@ -62,10 +62,13 @@ Open PowerShell in the repository root:
 
 ```powershell
 java -version
+docker compose up -d postgres
 .\mvnw.cmd clean verify
 ```
 
-Confirm the command succeeds. This project targets Java 21. The checked-in
+The application-context test connects to PostgreSQL, so start the local
+database first (or configure an equivalent test database). Confirm the command
+succeeds. This project targets Java 21. The checked-in
 GitHub workflow currently selects JDK 25; reconcile that CI/runtime difference
 before accepting CI as the release gate.
 
@@ -121,11 +124,17 @@ Then obtain and record the registry digest using your registry's approved
 inspection tool. Do not assume a local image ID is the same thing as the
 registry digest.
 
-**Do not use `scripts/build-and-sign.sh` as-is for a commercial release.** It
-is a Bash helper, can create a Cosign keypair with an empty password in the
-working directory, and only prints signing/push commands. It is not a complete
-secure signing and publishing workflow. Never check a signing private key into
-the repository or send it to the customer.
+`scripts/build-and-sign.sh` builds an unsigned local image and extracts its
+SBOM; it does not publish or sign. For a signed Docker Hub release, push a
+version tag such as `v1.2.0`. The
+`.github/workflows/release-container.yml` workflow runs `mvnw clean verify`
+with PostgreSQL, builds and pushes the image, keylessly signs it with Cosign,
+and attests the CycloneDX SBOM. Configure the repository secrets
+`DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` before creating a release tag.
+
+The workflow uses GitHub's OIDC identity and Sigstore transparency log; do not
+create or store a Cosign private key. Give the customer the exact image digest,
+tag, SBOM-attestation verification command, and signing workflow identity.
 
 ### Optional: offline image delivery
 

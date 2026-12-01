@@ -92,7 +92,7 @@ public class AiInventoryService {
     }
 
     /**
-     * Evaluates model lifecycle status purely from RAM (< 0.05 ms).
+     * Evaluates model lifecycle status from the local inventory cache.
      * If an unknown model appears, registers it asynchronously as SHADOW_UNAPPROVED.
      */
     public Optional<PolicyDecision.Deny> checkLifecycleGate(
@@ -170,7 +170,10 @@ public class AiInventoryService {
                 && !asset.businessOwnerEmail().endsWith(".local");
 
         return Optional.of(Map.<String, Object>ofEntries(
-                Map.entry("factsheetStandard", "ISO-42001 / NIST-AI-RMF-1.0"),
+                Map.entry("assessmentType", "OPERATIONAL_READINESS_INDICATOR"),
+                Map.entry("assessmentDisclaimer",
+                        "This heuristic inventory summary is not a compliance determination, audit, or certification."),
+                Map.entry("factsheetStandard", "Reference mapping only: ISO/IEC 42001 and NIST AI RMF 1.0"),
                 Map.entry("assetId", asset.assetId()),
                 Map.entry("tenantId", asset.tenantId()),
                 Map.entry("modelIdentifier", asset.modelIdentifier()),
@@ -185,7 +188,7 @@ public class AiInventoryService {
                         "averageLatencyMs", asset.avgLatencyMs()
                 )),
                 Map.entry("auditReadinessStatus",
-                        complianceReady ? "COMPLIANT_FOR_PRODUCTION" : "ACTION_REQUIRED")
+                        complianceReady ? "INDICATORS_MET_NOT_CERTIFICATION" : "ACTION_REQUIRED")
         ));
     }
 

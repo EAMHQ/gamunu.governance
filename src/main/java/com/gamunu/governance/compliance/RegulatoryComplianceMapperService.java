@@ -107,6 +107,9 @@ public class RegulatoryComplianceMapperService {
         Map<String, Object> report = new LinkedHashMap<>();
         report.put("generatedAt", Instant.now().toString());
         report.put("tenantId", tenantId);
+        report.put("assessmentType", "OPERATIONAL_READINESS_INDICATOR");
+        report.put("disclaimer",
+                "Heuristic implementation and configuration checks only; not an audit, legal opinion, or certification.");
         report.put("overallReadinessScorePercent", readinessPercent);
         report.put("controlsPassed", passed + " / " + controls.size());
         report.put("frameworkMappings", controls);

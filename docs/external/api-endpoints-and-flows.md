@@ -43,7 +43,7 @@ The verified JWT may provide these claims used by the application:
 | `gamunu_tenant` | Tenant context for policy and tenant-scoped APIs. |
 | `department` | Department access check. |
 | `clearance` | `PUBLIC`, `INTERNAL`, `CONFIDENTIAL`, or `RESTRICTED` authorization comparisons. |
-| `client_surface` | Such as `BROWSER` or `AGENT_MCP`. |
+| `client_surface` | Such as `BROWSER` or `AGENT_MCP`; the MCP proxy sets its route surface to `AGENT_MCP` so a token claim cannot mislabel an MCP call. |
 | `msp_org_id` | Optional MSP parent check. |
 | `roles` / `role` | Governance reviewer/admin permissions and trusted telemetry-ingestor permission. |
 
@@ -77,6 +77,10 @@ your own production tokens.
 | `POST /api/v1/compliance/telemetry/evaluate` | Model, latency, outcome, optional sample | Submit a sample to the in-memory drift/fairness monitor. |
 | `POST /api/v1/dev/token` | Evaluation identity fields | Mint a local-only token when guided mode is on. |
 | `GET /actuator/health` | None | Health check; permitted without authentication. |
+| `GET /actuator/health/liveness` | None | Liveness probe; permitted without authentication. |
+| `GET /actuator/health/readiness` | None | Readiness probe; permitted without authentication. |
+| `GET /actuator/info` | None | Actuator information; requires authentication in the current security configuration. |
+| `GET /actuator/prometheus` | None | Prometheus metrics; requires authentication in the current security configuration. |
 
 Unless noted otherwise, application APIs require an authenticated JWT. The
 global security configuration does not make every authenticated caller an
@@ -204,12 +208,13 @@ upstream response fails rather than selecting a client-provided destination.
 }
 ```
 
-The arguments must be a JSON object if supplied. The gateway checks a cached
-tenant/server/tool rule, caller clearance, a small set of destructive SQL/shell
-patterns, and critical-secret patterns. It applies a maximum of 10 tool calls
-per session/subject in a 15-minute window. Allowed calls are sent to the
-configured server; incoming user JWTs are not forwarded, though a configured
-per-server bearer credential can be used.
+The arguments must be a JSON object if supplied. The gateway checks the
+caller's tenant identity and department, a cached tenant/server/tool rule,
+per-tool caller clearance and autonomous-agent permission, a small set of
+destructive SQL/shell patterns, and critical-secret patterns. It applies a
+maximum of 10 tool calls per session/subject in a 15-minute window. Allowed
+calls are sent to the configured server; incoming user JWTs are not forwarded,
+though a configured per-server bearer credential can be used.
 
 Possible outcomes:
 
@@ -324,10 +329,10 @@ Response shape:
 
 The caller must hold governance reviewer/admin authority and the path tenant
 must match the caller's verified tenant; missing identity returns 401 and an
-unauthorized role or tenant returns 403. An altered row, broken link, or
-sequence gap returns `intact: false`, the verified count, the sequence where
-verification stopped, and a reason. The endpoint validates the chain and entry
-hashes; it does not verify the stored Ed25519 checkpoint signatures.
+unauthorized role or tenant returns 403. An altered row, broken link, sequence
+gap, or missing/invalid Ed25519 checkpoint signature returns `intact: false`,
+the verified count, the sequence where verification stopped, and a reason.
+Checkpoint verification requires the matching public key to be configured.
 
 ### `GET /api/v1/ops/support-bundle`
 
@@ -366,10 +371,12 @@ immediate read.
 **Useful when:** A governance reviewer needs the generated summary for an
 already registered tenant model.
 
-Returns a factsheet with `factsheetStandard`, asset and model identifiers,
-provider, accountable owner, lifecycle, risk classification, intended purpose,
-live request/PII/latency telemetry, and `auditReadinessStatus`. Returns 404
-when the model isn't in the in-memory inventory cache.
+Returns a factsheet with `factsheetStandard`, `assessmentType`,
+`assessmentDisclaimer`, asset and model identifiers, provider, accountable
+owner, lifecycle, risk classification, intended purpose, live request/PII/
+latency telemetry, and `auditReadinessStatus`. The readiness status is
+`INDICATORS_MET_NOT_CERTIFICATION` or `ACTION_REQUIRED`. Returns 404 when the
+model isn't in the in-memory inventory cache.
 
 The readiness string is a computed application summary, not an external
 certification or guarantee of regulatory compliance.
@@ -406,11 +413,12 @@ the asset doesn't exist. Updates are scoped to the caller's tenant.
 **Useful when:** An operator wants a high-level view of code-generated control
 evidence for the caller's tenant.
 
-Returns `generatedAt`, `tenantId`, `overallReadinessScorePercent`,
-`controlsPassed`, and `frameworkMappings`. Each mapping includes a framework,
-control ID/title, `PASS` or `ATTENTION_REQUIRED`, and a summary of the evidence.
-The result is a heuristic aggregation of current database/cache values. It is
-not a certification, audit opinion, or proof of compliance with a framework.
+Returns `generatedAt`, `tenantId`, `assessmentType`, `disclaimer`,
+`overallReadinessScorePercent`, `controlsPassed`, and `frameworkMappings`.
+Each mapping includes a framework, control ID/title, `PASS` or
+`ATTENTION_REQUIRED`, and a summary of the evidence. The result is a heuristic
+aggregation of current database/cache values. It is not a certification, audit
+opinion, or proof of compliance with a framework.
 
 ### `GET /api/v1/compliance/risk-register`
 
@@ -519,6 +527,18 @@ Liveness/readiness probe support is enabled in the application configuration.
 Do not expose management endpoints broadly. The configured web exposure list
 includes `health`, `info`, and `prometheus`; only health paths are explicitly
 permitted without authentication.
+
+The other exposed Actuator routes are:
+
+- `GET /actuator/health/liveness`
+- `GET /actuator/health/readiness`
+- `GET /actuator/info`
+- `GET /actuator/prometheus`
+
+The liveness and readiness health paths are public like `/actuator/health`.
+The info and Prometheus paths require a valid Bearer token under the current
+security configuration. Restrict all management routes at the network layer
+as well.
 
 ## 11. Common call patterns
 

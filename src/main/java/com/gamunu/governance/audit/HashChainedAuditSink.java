@@ -37,13 +37,16 @@ public class HashChainedAuditSink implements GovernanceEventSink {
     public HashChainedAuditSink(
             JdbcTemplate jdbcTemplate,
             FairnessAndDriftMonitorService driftMonitor,
-            @Value("${gamunu.audit.signing-private-key-b64:}") String configuredPrivKeyB64
+            @Value("${gamunu.audit.signing-private-key-b64:}") String configuredPrivKeyB64,
+            @Value("${gamunu.audit.signing-public-key-b64:}") String configuredPubKeyB64
     ) throws Exception {
         this.jdbcTemplate = jdbcTemplate;
         this.driftMonitor = driftMonitor;
         if (configuredPrivKeyB64 != null && !configuredPrivKeyB64.isBlank()) {
             this.checkpointSigningKey = CryptoUtils.decodeEd25519PrivateKey(configuredPrivKeyB64);
-            this.checkpointVerifyKey = null;
+            this.checkpointVerifyKey = configuredPubKeyB64 != null && !configuredPubKeyB64.isBlank()
+                    ? CryptoUtils.decodeEd25519PublicKey(configuredPubKeyB64)
+                    : null;
         } else {
             // Auto-generates an ephemeral Ed25519 checkpoint key in local dev mode
             KeyPair kp = CryptoUtils.generateEd25519KeyPair();
@@ -151,6 +154,12 @@ public class HashChainedAuditSink implements GovernanceEventSink {
     public String getActivePublicKeyBase64() {
         return checkpointVerifyKey != null
                 ? Base64.getEncoder().encodeToString(checkpointVerifyKey.getEncoded())
-                : "CONFIGURED_EXTERNAL_KEY";
+                : "UNAVAILABLE_CONFIGURE_GAMUNU_AUDIT_SIGNING_PUBLIC_KEY_B64";
+    }
+
+    public boolean verifyCheckpoint(String data, String signature) {
+        return checkpointVerifyKey != null
+                && signature != null
+                && CryptoUtils.verifyEd25519(data, signature, checkpointVerifyKey);
     }
 }

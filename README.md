@@ -1,15 +1,16 @@
-# Gamunu Governance
+# **[gamunu.governance](https://github.com/EAMHQ/gamunu.governance)**
 
-Gamunu Governance is a Java 21 / Spring Boot gateway for governing AI chat
-requests and Model Context Protocol (MCP) tool calls. It sits between customer
-applications or agents and configured AI providers or MCP servers, applying
-identity, tenant, policy, data-handling, and audit controls at a shared
-integration point.
+**A product by Enterprise Agent Management.**
+
+It sits between applications or AI agents and configured AI providers or MCP
+servers. It checks identity and policy, applies selected data-handling
+controls, forwards permitted requests, and provides APIs for inventory,
+operations, and governance review.
 
 The project is an API service and deployment foundation—not a complete
-governance web console or self-service SaaS product. This README summarizes the
-capabilities currently implemented in the repository. See the detailed
-[product features and business value guide](docs/product-features-and-business-value.md).
+governance web console or self-service SaaS product. It requires PostgreSQL,
+an identity provider for shared/production use, and an AI provider for
+successful live chat requests.
 
 ## What it does
 
@@ -132,18 +133,19 @@ deployments must still explicitly set the property to `false` and configure
 OIDC. Do not expose guided mode to a shared or public network.
 
 The project builds a non-root Java 21 container and generates a CycloneDX SBOM.
-The Dockerfile skips tests during image construction; run `mvnw clean verify`
-separately before building a release image. The Kubernetes manifest is a
-reference template and must be reviewed for the target environment.
+Local Docker builds skip tests; the version-tag release workflow runs
+`mvnw clean verify` before building and publishing a signed image. The
+Kubernetes manifest is a reference template and must be reviewed for the
+target environment.
 
 ## Important limitations
 
 Do not treat the current repository as proof of the following capabilities:
 
 - **Enforced commercial entitlements:** seat, tenant, feature, edition, and
-  license RPM limits are not enforced. The sample license generator contains
-  private signing-key material and its payload does not match the runtime
-  schema. Do not issue customer licenses from it.
+  license RPM limits are not enforced. Do not rely on license status to
+  enable or restrict features; confirm supported entitlements for your release
+  with Enterprise Agent Management.
 - **Automatic customer or tenant provisioning:** the database supports
   tenant-scoped records, but there is no tenant onboarding API or customer
   administration portal. Test isolation end to end; use dedicated deployments
@@ -158,15 +160,19 @@ Do not treat the current repository as proof of the following capabilities:
   URL and `SIDECAR` setting exist, but those distinct runtime behaviors are not
   implemented in the current request path.
 
-Review the [security findings and current remediation status](SECURITY-REVIEW.md)
-before a customer deployment.
+Review the customer-facing [deployment configuration](docs/external/configuration-guide.md)
+and [license limitations](docs/external/license-setup.md) before installation.
 
-## Documentation
+## Customer handover documentation
 
-- [Product features and business value](docs/product-features-and-business-value.md)
-- [Product architecture and data flows](docs/architecture.md)
-- [Developer setup and configuration](docs/developer-setup.md)
-- [API endpoints, payloads, and flows](docs/api-endpoints-and-flows.md)
-- [Product-owner customer handover](docs/product-owner-handover.md)
-- [Docker image and license delivery](docs/customer-image-and-license-delivery.md)
-- [Security review](SECURITY-REVIEW.md)
+Only the following `docs/external/` guides are intended for customer handover.
+Do not include EAM engineering, release, or internal testing documents in a
+customer handover package.
+
+- [Product overview](docs/external/product-overview.md)
+- [Product features and business value](docs/external/product-features-and-business-value.md)
+- [Docker Hub installation guide](docs/external/docker-hub-installation.md)
+- [Deployment configuration guide](docs/external/configuration-guide.md)
+- [Feature-to-API guide](docs/external/feature-api-guide.md)
+- [Complete API endpoints, payloads, and flows](docs/external/api-endpoints-and-flows.md)
+- [License setup and current limitations](docs/external/license-setup.md)
