@@ -14,7 +14,11 @@ tenant provisioning.
 > current code. Complete the release blockers in section 3 before making those
 > guarantees.
 
-Related guides: [developer setup](../external/developer-setup.md) and
+Related guides: [local source development](./local-source-development.md),
+[customer image and license delivery](./customer-image-and-license-delivery.md),
+[Docker Hub installation](../external/docker-hub-installation.md),
+[configuration](../external/configuration-guide.md),
+[license limitations](../external/license-setup.md), and
 [product architecture](./architecture.md).
 
 ## 1. Understand what you are handing over
@@ -110,10 +114,13 @@ From PowerShell at the repository root, with Java 21 and Docker installed:
 
 ```powershell
 java -version
+docker compose up -d postgres
 .\mvnw.cmd clean verify
 ```
 
-The build should complete successfully before building the image. Maven creates
+The application-context test connects to PostgreSQL, so start the local
+database first (or configure an equivalent test database). The build should
+complete successfully before building the image. Maven creates
 the application JAR and CycloneDX SBOM under `target\`. The current GitHub
 workflow selects JDK 25 while the project targets Java 21; reconcile and verify
 the CI runtime before treating CI as the release authority.
@@ -140,11 +147,13 @@ from this exact source build.
    verification material and verification command.
 5. Verify the signature and digest independently before release.
 
-The helper `scripts/build-and-sign.sh` is a Bash script, not a Windows
-PowerShell script. More importantly, it can create a Cosign keypair with an
-empty password in the working directory. Do not run that default flow for a
-customer release or commit any generated key. Use an approved key-management
-procedure instead.
+The `scripts/build-and-sign.sh` helper creates only an unsigned local image.
+For a signed Docker Hub release, push a version tag such as `v1.2.0`. The
+`.github/workflows/release-container.yml` workflow runs tests, publishes the
+image, signs it keylessly with GitHub OIDC/Cosign, and attests the SBOM.
+Configure `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` as repository secrets
+before tagging. Give the customer the immutable image digest and the
+workflow identity needed to verify the signature and attestation.
 
 For an approved offline transfer, export only the already verified image:
 

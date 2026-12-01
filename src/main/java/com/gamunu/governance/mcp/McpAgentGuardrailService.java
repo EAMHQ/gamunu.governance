@@ -1,6 +1,7 @@
 package com.gamunu.governance.mcp;
 
 import com.gamunu.governance.identity.VerifiedCallerIdentity.CallerClaims;
+import com.gamunu.governance.identity.VerifiedCallerIdentity.ClientSurface;
 import com.gamunu.governance.redaction.PiiRedactionEngine;
 import com.gamunu.governance.redaction.PiiRedactionEngine.InspectionResult;
 import com.gamunu.governance.resilience.TenantPolicyCache.ClearanceLevel;
@@ -39,7 +40,8 @@ public class McpAgentGuardrailService {
             String riskTier,
             boolean allowed,
             boolean requiresHumanApproval,
-            ClearanceLevel minClearance
+            ClearanceLevel minClearance,
+            boolean allowAutonomousAgents
     ) {}
 
     public sealed interface ToolCallVerdict permits
@@ -77,7 +79,8 @@ public class McpAgentGuardrailService {
         try {
             List<McpToolRule> rules = jdbcTemplate.query("""
                     SELECT tenant_id, mcp_server_name, tool_name, risk_tier,
-                           allowed, requires_human_approval, min_clearance
+                           allowed, requires_human_approval, min_clearance,
+                           allow_autonomous_agents
                     FROM mcp_tool_policies
                     """,
                     (rs, rowNum) -> new McpToolRule(
@@ -87,7 +90,8 @@ public class McpAgentGuardrailService {
                             rs.getString("risk_tier"),
                             rs.getBoolean("allowed"),
                             rs.getBoolean("requires_human_approval"),
-                            ClearanceLevel.valueOf(rs.getString("min_clearance"))
+                            ClearanceLevel.valueOf(rs.getString("min_clearance")),
+                            rs.getBoolean("allow_autonomous_agents")
                     )
             );
             rules.stream()
@@ -130,6 +134,11 @@ public class McpAgentGuardrailService {
                     "Tool '" + toolName + "' requires '" + rule.minClearance() + "' clearance.");
         }
 
+        if (caller.surface() == ClientSurface.AGENT_MCP && !rule.allowAutonomousAgents()) {
+            return new ToolCallVerdict.Blocked(403, "mcp_agent_surface_blocked",
+                    "Autonomous MCP agents are disabled for this tool.");
+        }
+
         // 4. Argument Injection & DLP Inspection
         String args = rawArgumentsJson != null ? rawArgumentsJson : "{}";
         if (DANGEROUS_ARGUMENT_PATTERN.matcher(args).find()) {
@@ -170,7 +179,10 @@ public class McpAgentGuardrailService {
 
     public boolean isToolVisibleToCaller(CallerClaims caller, String mcpServer, String toolName) {
         return findRule(caller.tenantId(), mcpServer, toolName)
-                .map(r -> r.allowed() && caller.clearance().ordinal() >= r.minClearance().ordinal())
+                .map(r -> r.allowed()
+                        && caller.clearance().ordinal() >= r.minClearance().ordinal()
+                        && (caller.surface() != ClientSurface.AGENT_MCP
+                        || r.allowAutonomousAgents()))
                 .orElse(false);
     }
 

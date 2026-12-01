@@ -38,7 +38,7 @@ public class FairnessAndDriftMonitorService {
     }
 
     /**
-     * Called asynchronously after request completion. Uses lock-free LongAdders (zero hot-path latency).
+     * Called by the asynchronous audit worker; lock-free counters minimize worker-thread contention.
      */
     public void recordObservation(
             String tenantId,

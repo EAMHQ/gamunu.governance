@@ -42,10 +42,18 @@ public class VerifiedCallerIdentity {
     ) {}
 
     /**
-     * Extracts cryptographically verified OIDC/JWT claims from Spring Security's ThreadLocal context
-     * in microseconds—zero network or DB calls.
+     * Extracts cryptographically verified OIDC/JWT claims from Spring Security's
+     * context without network or database calls.
      */
     public Optional<CallerClaims> currentCaller(String surfaceHeader) {
+        return currentCaller(surfaceHeader, false);
+    }
+
+    public Optional<CallerClaims> currentCallerOnSurface(ClientSurface surface) {
+        return currentCaller(surface.name(), true);
+    }
+
+    private Optional<CallerClaims> currentCaller(String surfaceHeader, boolean enforceSurface) {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
         if (auth == null || !(auth.getPrincipal() instanceof Jwt jwt)) {
             return Optional.empty();
@@ -62,10 +70,12 @@ public class VerifiedCallerIdentity {
         String mspOrgId = jwt.getClaimAsString("msp_org_id");
 
         ClearanceLevel clearance = parseClearance(jwt.getClaimAsString("clearance"));
-        ClientSurface surface = parseSurface(firstNonBlank(jwt.getClaimAsString("client_surface"), surfaceHeader));
+        ClientSurface callerSurface = enforceSurface
+                ? parseSurface(surfaceHeader)
+                : parseSurface(firstNonBlank(jwt.getClaimAsString("client_surface"), surfaceHeader));
 
         return Optional.of(new CallerClaims(
-                subject, email.toLowerCase(), tenantId, idpTid, department, clearance, surface, mspOrgId
+                subject, email.toLowerCase(), tenantId, idpTid, department, clearance, callerSurface, mspOrgId
         ));
     }
 

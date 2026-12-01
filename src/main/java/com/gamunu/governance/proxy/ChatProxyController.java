@@ -105,7 +105,7 @@ public class ChatProxyController {
             return;
         }
 
-        // 1. Pre-Flight Governance Check (Evaluated in RAM in < 1ms)
+        // 1. Pre-flight governance check using verified claims and local caches
         PolicyDecision decision = policyEvaluator.evaluatePreFlight(ctx, unifiedPayload);
         if (decision instanceof PolicyDecision.Deny deny) {
             writeJsonError(servletResponse, deny.httpStatus(), deny.errorCode(), deny.userSafeMessage(), traceId);
@@ -259,7 +259,7 @@ public class ChatProxyController {
             return status < 500;
         }
 
-        String governedBody = streamInterceptor.onChunk(ctx, upstreamResp.body());
+        String governedBody = streamInterceptor.onStandardResponse(ctx, upstreamResp.body());
         servletResponse.setStatus(status);
         servletResponse.setContentType(MediaType.APPLICATION_JSON_VALUE);
         servletResponse.getOutputStream().write(governedBody.getBytes(StandardCharsets.UTF_8));

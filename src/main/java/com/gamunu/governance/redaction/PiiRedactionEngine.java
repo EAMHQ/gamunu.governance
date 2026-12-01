@@ -24,7 +24,7 @@ public class PiiRedactionEngine {
     ) {}
 
     /**
-     * Scans and redacts sensitive entities in < 0.2 ms using compiled DFA regexes + Luhn verification.
+     * Scans supported sensitive-data patterns using precompiled regular expressions and Luhn verification.
      */
     public InspectionResult inspectAndRedact(String input) {
         if (input == null || input.isEmpty()) {

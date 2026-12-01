@@ -15,13 +15,7 @@ docker cp "${CONTAINER_ID}:/app/sbom/bom.json" dist/gamunu-sbom-${IMAGE_TAG}.jso
 docker rm "${CONTAINER_ID}" >/dev/null
 echo "    Saved SBOM to dist/gamunu-sbom-${IMAGE_TAG}.json"
 
-echo "==> [3/4] Generating Cosign signing keypair (if not already present)"
-if [ ! -f cosign.key ]; then
-  COSIGN_PASSWORD="" cosign generate-key-pair
-fi
-
-echo "==> [4/4] Signing container image & attesting SBOM (when pushed to registry)"
-echo "    Push command   : docker push ${FULL_IMAGE}"
-echo "    Sign command   : cosign sign --key cosign.key ${FULL_IMAGE}"
-echo "    Attest SBOM    : cosign attest --key cosign.key --predicate dist/gamunu-sbom-${IMAGE_TAG}.json --type cyclonedx ${FULL_IMAGE}"
-echo "    Verify command : cosign verify --key cosign.pub ${FULL_IMAGE}"
+echo "==> Local image built; local builds are unsigned."
+echo "    Signed releases are published by .github/workflows/release-container.yml"
+echo "    Push a version tag such as v${IMAGE_TAG} after configuring the"
+echo "    DOCKERHUB_USERNAME and DOCKERHUB_TOKEN repository secrets."

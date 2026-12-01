@@ -38,6 +38,9 @@ management:
 
 gamunu:
   deployment-mode: ${GAMUNU_DEPLOYMENT_MODE:GATEWAY}
+  audit:
+    signing-private-key-b64: ${GAMUNU_AUDIT_SIGNING_PRIVATE_KEY_B64:}
+    signing-public-key-b64: ${GAMUNU_AUDIT_SIGNING_PUBLIC_KEY_B64:}
   setup:
     guided-mode: ${GAMUNU_SETUP_GUIDED_MODE:true}
   upstream:

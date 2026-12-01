@@ -2,6 +2,7 @@ package com.gamunu.governance.audit;
 
 import com.gamunu.governance.identity.VerifiedCallerIdentity;
 import com.gamunu.governance.identity.VerifiedCallerIdentity.CallerClaims;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.server.ResponseStatusException;
@@ -17,10 +18,21 @@ public class AuditChainVerifier {
 
     private final JdbcTemplate jdbcTemplate;
     private final VerifiedCallerIdentity callerIdentity;
+    private final HashChainedAuditSink auditSink;
 
-    public AuditChainVerifier(JdbcTemplate jdbcTemplate, VerifiedCallerIdentity callerIdentity) {
+    @Autowired
+    public AuditChainVerifier(
+            JdbcTemplate jdbcTemplate,
+            VerifiedCallerIdentity callerIdentity,
+            HashChainedAuditSink auditSink
+    ) {
         this.jdbcTemplate = jdbcTemplate;
         this.callerIdentity = callerIdentity;
+        this.auditSink = auditSink;
+    }
+
+    public AuditChainVerifier(JdbcTemplate jdbcTemplate, VerifiedCallerIdentity callerIdentity) {
+        this(jdbcTemplate, callerIdentity, null);
     }
 
     public record VerificationReport(
@@ -53,7 +65,7 @@ public class AuditChainVerifier {
         List<Map<String, Object>> rows = jdbcTemplate.queryForList("""
                 SELECT audit_id::text, tenant_id, seq_num, trace_id, subject_id, model,
                        upstream_status, latency_ms, outcome, risk_tags, payload_digest,
-                       prev_hash, entry_hash
+                       prev_hash, entry_hash, checkpoint_sig
                 FROM audit_events
                 WHERE tenant_id = ?
                 ORDER BY seq_num ASC
@@ -94,6 +106,17 @@ public class AuditChainVerifier {
             if (!recomputed.equals(storedHash)) {
                 return new VerificationReport(tenantId, false, seq - 1, seq,
                         "Tampered payload detected at seq=" + seq + ": stored hash does not match recomputed SHA-256.");
+            }
+
+            String checkpointSignature = (String) row.get("checkpoint_sig");
+            boolean checkpointRequired = seq == 1L || seq % 100L == 0L;
+            if (checkpointRequired || checkpointSignature != null) {
+                String checkpointData = tenantId + ":" + seq + ":" + storedHash;
+                if (auditSink == null || !auditSink.verifyCheckpoint(checkpointData, checkpointSignature)) {
+                    return new VerificationReport(tenantId, false, seq - 1, seq,
+                            "Missing or invalid Ed25519 checkpoint signature at seq=" + seq
+                                    + "; configure a trusted public verification key.");
+                }
             }
 
             expectedPrevHash = storedHash;

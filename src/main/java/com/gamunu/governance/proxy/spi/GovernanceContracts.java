@@ -34,6 +34,10 @@ public final class GovernanceContracts {
     public interface StreamChunkInterceptor{
         String onChunk(GovernanceContext context, String rawChunk);
 
+        default String onStandardResponse(GovernanceContext context, String responseBody) {
+            return responseBody;
+        }
+
         default String onComplete(GovernanceContext context){
             return "";
         }
