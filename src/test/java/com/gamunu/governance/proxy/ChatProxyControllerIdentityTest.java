@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.proxy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -88,7 +89,7 @@ class ChatProxyControllerIdentityTest {
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.setRemoteAddr("127.0.0.1");
         MockHttpServletResponse response = new MockHttpServletResponse();
-        controller.proxyChatCompletions(envelope, "Bearer incoming", tenantHeader, request, response);
+        controller.proxyChatCompletions(envelope, tenantHeader, request, response);
         return response;
     }
 
@@ -96,7 +97,8 @@ class ChatProxyControllerIdentityTest {
         return new GamunuProperties(
                 GamunuProperties.DeploymentMode.GATEWAY,
                 new GamunuProperties.SetupConfig(false),
-                new GamunuProperties.UpstreamConfig("https://example.com", "", "", 3_000, 1_000),
+                new GamunuProperties.UpstreamConfig(
+                        "https://example.com", "", "primary-test-key", 3_000, 1_000),
                 new GamunuProperties.McpConfig(Map.of(), 3_000, 30_000));
     }
 }

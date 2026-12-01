@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.proxy.model;
 import com.fasterxml.jackson.annotation.JsonAnyGetter;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;

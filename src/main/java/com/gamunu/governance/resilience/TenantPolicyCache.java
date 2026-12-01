@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.resilience;
 
 import com.github.benmanes.caffeine.cache.Cache;
@@ -98,12 +99,6 @@ public class TenantPolicyCache {
                             rs.getString("psa_webhook_url")
                     )
             );
-            tenants.forEach(t -> tenantCache.put(t.tenantId(), t));
-            Set<String> activeTenantIds = tenants.stream()
-                    .map(TenantProfile::tenantId)
-                    .collect(Collectors.toSet());
-            tenantCache.asMap().keySet().removeIf(tenantId -> !activeTenantIds.contains(tenantId));
-
             List<CompiledPolicy> all = jdbcTemplate.query("""
                     SELECT p.policy_id, p.tenant_id, p.policy_name, p.route_pattern,
                            p.failure_mode, p.chatbot_state, p.reroute_model,
@@ -129,8 +124,13 @@ public class TenantPolicyCache {
                     )
             );
 
+            Set<String> activeTenantIds = tenants.stream()
+                    .map(TenantProfile::tenantId)
+                    .collect(Collectors.toSet());
             var policiesByTenant = all.stream()
                     .collect(Collectors.groupingBy(CompiledPolicy::tenantId));
+            tenants.forEach(t -> tenantCache.put(t.tenantId(), t));
+            tenantCache.asMap().keySet().removeIf(tenantId -> !activeTenantIds.contains(tenantId));
             tenants.forEach(tenant -> policyCache.put(
                     tenant.tenantId(), policiesByTenant.getOrDefault(tenant.tenantId(), List.of())));
             policyCache.asMap().keySet().removeIf(tenantId -> !activeTenantIds.contains(tenantId));

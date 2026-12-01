@@ -7,13 +7,14 @@ otherwise noted.
 
 Read this before using the repository's current licensing code:
 
-> **Do not issue a commercial license from the current checked-in generator.**
-> The generator contains vendor private-key material in source code, and its
-> license payload uses a `features` field while the runtime reads
-> `enabledFeatures`. The runtime also does not enforce the advertised seat,
-> tenant, request-rate, deployment-mode, or edition limits. Treat the embedded
-> private key as compromised. Rotate it and repair/test the issuance workflow
-> before using any commercial license.
+> **The CLI is not a complete customer-issuance workflow.** It requires
+> signing keys through environment variables and the runtime accepts both
+> `features` and `enabledFeatures`. However, the CLI contains hardcoded example
+> claims and prints the signed token to stdout. Use it only within an
+> organization-approved protected issuance process. Any private key committed
+> in earlier repository history must be treated as compromised and rotated.
+> Seat, tenant-count, deployment-mode, edition, and licensed RPM limits are
+> not enforced; selected feature APIs are gated.
 
 For general product readiness, tenant limitations, deployment, and acceptance
 gates, see [the product owner handover runbook](./product-owner-handover.md).
@@ -180,39 +181,33 @@ after a security review. This does not create technical seat enforcement.
 
 ## 4. License lifecycle: what happens in the current code
 
-The code has a standalone `LicenseGeneratorCli` example and a Spring
+The code has a standalone `LicenseGeneratorCli` and a Spring
 `OfflineLicenseManager`. The manager reads:
 
 - `GAMUNU_LICENSE_TOKEN`
 - `GAMUNU_LICENSE_PUBLIC_KEY_V1_B64`
 
 It verifies an Ed25519-signed payload at application startup, checks a local
-database revocation table, and records an in-memory license state. This is not
-a complete product-owner licensing service: there is no supported license
-portal or secure issuance command, and the application doesn't enforce seat
-limits or all fields emitted by the example generator.
+database revocation table, tracks license state, and gates selected MCP,
+inventory, compliance, and support-bundle APIs by feature claim. The generator
+requires signing keys from environment variables, and the runtime accepts both
+`features` and `enabledFeatures`. However, this is not a complete license
+service: there is no portal or reviewed issuance workflow, customer claims are
+hardcoded examples, and the signed token is printed to stdout.
 
-Do not use `LicenseGeneratorCli` to create a customer token today:
+Do not treat the CLI as a customer self-service tool or run it with production
+keys from an ordinary developer shell. Use only under an approved protected
+signing and delivery process. The following limits are not runtime-enforced:
 
-1. Its source contains the vendor private key. Treat the key as exposed and
-   unusable for trustworthy future licenses.
-2. The generator emits a JSON property named `features`, while the runtime
-   payload record expects `enabledFeatures`. These must be made consistent and
-   covered by an issue-then-verify test before issuance.
-3. `maxSeats` is stored in license state, but no runtime path counts seats or
-   blocks users when the limit is reached.
-4. `maxTenants`, `maxRequestsPerMinute`, `allowedDeploymentModes`, and
-   `editionTier` are not enforced by the runtime license manager.
-5. License expiry/grace behavior is not equivalent to shutting off or
-   enforcing commercial feature limits; the core proxy is intended to remain
-   fail-open.
+1. `maxSeats`: no active-seat counting or rejection when the limit is reached.
+2. `maxTenants`: no tenant provisioning flow or tenant-count enforcement.
+3. `maxRequestsPerMinute`: not connected to the runtime request quota.
+4. `allowedDeploymentModes` and `editionTier`: not enforced.
+5. Feature gates apply only to selected APIs, not every route.
+6. Grace/expiry handling does not mean all commercial entitlements are
+   enforced; core chat/audit remain available after add-on feature reduction.
 
-**Therefore there is no safe, supported license-generation command to give an
-operator for the current source tree.** Do not edit the checked-in CLI's
-customer values and run it. Do not copy its current public key into a customer
-deployment and assume the result is secure.
-
-## 5. License issuance procedure after engineering fixes
+## 5. License issuance procedure under approved key custody
 
 Complete and test all of the following before issuing a real customer license.
 These are release requirements, not steps that can be completed by editing
@@ -220,9 +215,9 @@ customer details in the existing CLI.
 
 ### Step 1: Repair key custody
 
-1. Remove the exposed private-key material from the source and build history
-   according to the organization's incident/key-rotation process. Removing a
-   string in a later commit does not make the old key secret again.
+1. Revoke and rotate any private key exposed in repository history according
+   to the organization's incident/key-rotation process. Removing a string in a
+   later commit does not make the old key secret again.
 2. Generate a new Ed25519 vendor keypair in an approved offline, HSM, or KMS
    workflow. The private key must never be embedded in the application, source
    repository, container, or customer package.
@@ -240,15 +235,17 @@ human identities within a defined period), what counts as a tenant, how
 overages behave, and what happens on expiry/revocation. Have product, legal,
 security, and engineering agree on those definitions.
 
-The runtime must enforce the agreed seat, tenant, feature, and any throughput
-limits. Add tests proving both an allowed request and rejection at each limit.
-Do not label a field an entitlement or quote it as a technical cap until the
-application enforces it.
+The runtime must enforce any agreed seat, tenant, feature, and throughput
+limits. Selected feature checks already exist, but must be matched to contract
+claims and tested route by route. Add tests proving both an allowed request
+and rejection at each remaining limit. Do not label a field an enforced
+entitlement until the application actually applies it.
 
 ### Step 3: Use a fixed, tested license payload
 
-The issuance utility and application must use the same versioned schema. At
-minimum, agree on:
+The issuance utility and application must use the same versioned schema; the
+runtime currently accepts both `features` and `enabledFeatures`. At minimum,
+agree on:
 
 - Stable license ID and key ID.
 - Customer legal name or customer identifier.
@@ -263,7 +260,7 @@ unknown keys, expiry, grace behavior, and revocation as well.
 
 ### Step 4: Create, review, and record the customer's license
 
-Once an approved secure issuance tool exists:
+Once an approved secure issuance process exists:
 
 1. Confirm the customer identifier, product tier, start/end dates, and agreed
    enforced limits against the signed order/contract.
@@ -279,10 +276,10 @@ Once an approved secure issuance tool exists:
 6. Store the token as a protected secret. Treat it as sensitive even though it
    is signed; it is a bearer entitlement.
 
-No commands are provided here for invoking a future generator because the
-current repository does not have a safe, supported invocation or key custody
-contract. Document the exact command and review process only after that tool is
-implemented and tested.
+Do not run the CLI with production signing keys until the organization has
+approved its invocation, key custody, review, and protected output handling.
+Document the exact command and review process only after that workflow has
+been implemented and tested.
 
 ## 6. Deliver the license to the customer
 

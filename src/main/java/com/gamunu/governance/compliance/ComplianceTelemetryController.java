@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.compliance;
 
 import com.gamunu.governance.identity.VerifiedCallerIdentity;
 import com.gamunu.governance.identity.VerifiedCallerIdentity.CallerClaims;
+import com.gamunu.governance.licensing.OfflineLicenseManager;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
@@ -17,21 +19,25 @@ public class ComplianceTelemetryController {
     private final JdbcTemplate jdbcTemplate;
     private final VerifiedCallerIdentity callerIdentity;
     private final FairnessAndDriftMonitorService monitorService;
+    private final OfflineLicenseManager licenseManager;
 
     public ComplianceTelemetryController(
             JdbcTemplate jdbcTemplate,
             VerifiedCallerIdentity callerIdentity,
-            FairnessAndDriftMonitorService monitorService
+            FairnessAndDriftMonitorService monitorService,
+            OfflineLicenseManager licenseManager
     ) {
         this.jdbcTemplate = jdbcTemplate;
         this.callerIdentity = callerIdentity;
         this.monitorService = monitorService;
+        this.licenseManager = licenseManager;
     }
 
     @GetMapping("/alerts")
     public ResponseEntity<List<Map<String, Object>>> listTenantAlerts() {
         Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
         if (caller.isEmpty()) return ResponseEntity.status(401).build();
+        if (!driftFeatureEnabled()) return ResponseEntity.status(403).build();
 
         List<Map<String, Object>> alerts = jdbcTemplate.queryForList("""
                 SELECT alert_id::text, model_identifier, alert_type, severity,
@@ -49,6 +55,7 @@ public class ComplianceTelemetryController {
     public ResponseEntity<?> acknowledgeAlert(@PathVariable String alertId) {
         Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
         if (caller.isEmpty()) return ResponseEntity.status(401).build();
+        if (!driftFeatureEnabled()) return ResponseEntity.status(403).build();
         if (!callerIdentity.hasGovernanceReviewAuthority()) {
             return ResponseEntity.status(403).body(Map.of("error", "Governance reviewer authority is required"));
         }
@@ -74,6 +81,7 @@ public class ComplianceTelemetryController {
     public ResponseEntity<?> submitAndEvaluateSample(@RequestBody TelemetrySampleRequest req) {
         Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
         if (caller.isEmpty()) return ResponseEntity.status(401).build();
+        if (!driftFeatureEnabled()) return ResponseEntity.status(403).build();
         if (!callerIdentity.hasTelemetryIngestAuthority()) {
             return ResponseEntity.status(403).body(Map.of("error", "Trusted telemetry-ingestor authority is required"));
         }
@@ -96,5 +104,9 @@ public class ComplianceTelemetryController {
                 "status", "EVALUATED",
                 "tenantId", caller.get().tenantId()
         ));
+    }
+
+    private boolean driftFeatureEnabled() {
+        return licenseManager.isFeatureEnabled("DRIFT_AND_BIAS_MONITOR");
     }
 }

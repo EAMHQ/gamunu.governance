@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.inventory;
 
 import com.gamunu.governance.identity.VerifiedCallerIdentity;
 import com.gamunu.governance.identity.VerifiedCallerIdentity.CallerClaims;
+import com.gamunu.governance.licensing.OfflineLicenseManager;
 import com.gamunu.governance.inventory.AiInventoryService.LifecycleStage;
 import com.gamunu.governance.inventory.AiInventoryService.RegisteredAsset;
 import org.springframework.http.ResponseEntity;
@@ -21,21 +23,25 @@ public class AiInventoryController {
     private final AiInventoryService inventoryService;
     private final VerifiedCallerIdentity callerIdentity;
     private final JdbcTemplate jdbcTemplate;
+    private final OfflineLicenseManager licenseManager;
 
     public AiInventoryController(
             AiInventoryService inventoryService,
             VerifiedCallerIdentity callerIdentity,
-            JdbcTemplate jdbcTemplate
+            JdbcTemplate jdbcTemplate,
+            OfflineLicenseManager licenseManager
     ) {
         this.inventoryService = inventoryService;
         this.callerIdentity = callerIdentity;
         this.jdbcTemplate = jdbcTemplate;
+        this.licenseManager = licenseManager;
     }
 
     @GetMapping("/assets")
     public ResponseEntity<List<RegisteredAsset>> getTenantInventory() {
         Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
         if (caller.isEmpty()) return ResponseEntity.status(401).build();
+        if (!inventoryFeatureEnabled()) return ResponseEntity.status(403).build();
         return ResponseEntity.ok(inventoryService.listTenantAssets(caller.get().tenantId()));
     }
 
@@ -43,6 +49,7 @@ public class AiInventoryController {
     public ResponseEntity<?> getModelFactsheet(@PathVariable String modelIdentifier) {
         Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
         if (caller.isEmpty()) return ResponseEntity.status(401).build();
+        if (!inventoryFeatureEnabled()) return ResponseEntity.status(403).build();
 
         return inventoryService.generateAutomatedFactsheet(caller.get().tenantId(), modelIdentifier)
                 .map(ResponseEntity::ok)
@@ -63,6 +70,7 @@ public class AiInventoryController {
     ) {
         Optional<CallerClaims> caller = callerIdentity.currentCaller("BROWSER");
         if (caller.isEmpty()) return ResponseEntity.status(401).build();
+        if (!inventoryFeatureEnabled()) return ResponseEntity.status(403).build();
         if (!callerIdentity.hasGovernanceReviewAuthority()) {
             return ResponseEntity.status(403).body(Map.of("error", "Governance reviewer authority is required"));
         }
@@ -104,5 +112,9 @@ public class AiInventoryController {
                 "newStage", req.stage(),
                 "approvedBy", caller.get().email()
         ));
+    }
+
+    private boolean inventoryFeatureEnabled() {
+        return licenseManager.isFeatureEnabled("SHADOW_AI_INVENTORY");
     }
 }

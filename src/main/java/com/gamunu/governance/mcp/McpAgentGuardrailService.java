@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.mcp;
 
 import com.gamunu.governance.identity.VerifiedCallerIdentity.CallerClaims;
@@ -8,6 +9,7 @@ import com.gamunu.governance.resilience.TenantPolicyCache.ClearanceLevel;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import jakarta.annotation.PostConstruct;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -16,11 +18,13 @@ import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import tools.jackson.databind.ObjectMapper;
 
 @Service
 public class McpAgentGuardrailService {
@@ -41,8 +45,23 @@ public class McpAgentGuardrailService {
             boolean allowed,
             boolean requiresHumanApproval,
             ClearanceLevel minClearance,
-            boolean allowAutonomousAgents
-    ) {}
+            boolean allowAutonomousAgents,
+            String inputSchema
+    ) {
+        public McpToolRule(
+                String tenantId,
+                String mcpServerName,
+                String toolName,
+                String riskTier,
+                boolean allowed,
+                boolean requiresHumanApproval,
+                ClearanceLevel minClearance,
+                boolean allowAutonomousAgents
+        ) {
+            this(tenantId, mcpServerName, toolName, riskTier, allowed, requiresHumanApproval,
+                    minClearance, allowAutonomousAgents, "{\"type\":\"object\"}");
+        }
+    }
 
     public sealed interface ToolCallVerdict permits
             ToolCallVerdict.Permitted,
@@ -55,6 +74,7 @@ public class McpAgentGuardrailService {
 
     private final JdbcTemplate jdbcTemplate;
     private final PiiRedactionEngine redactionEngine;
+    private final McpToolSchemaValidator schemaValidator;
 
     // Hot RAM cache of tenant MCP rules (survives DB outages)
     private final Cache<String, List<McpToolRule>> toolRuleCache = Caffeine.newBuilder()
@@ -68,9 +88,19 @@ public class McpAgentGuardrailService {
             .expireAfterWrite(Duration.ofMinutes(15))
             .build();
 
-    public McpAgentGuardrailService(JdbcTemplate jdbcTemplate, PiiRedactionEngine redactionEngine) {
+    @Autowired
+    public McpAgentGuardrailService(
+            JdbcTemplate jdbcTemplate,
+            PiiRedactionEngine redactionEngine,
+            McpToolSchemaValidator schemaValidator
+    ) {
         this.jdbcTemplate = jdbcTemplate;
         this.redactionEngine = redactionEngine;
+        this.schemaValidator = schemaValidator;
+    }
+
+    public McpAgentGuardrailService(JdbcTemplate jdbcTemplate, PiiRedactionEngine redactionEngine) {
+        this(jdbcTemplate, redactionEngine, new McpToolSchemaValidator(new ObjectMapper()));
     }
 
     @PostConstruct
@@ -80,7 +110,7 @@ public class McpAgentGuardrailService {
             List<McpToolRule> rules = jdbcTemplate.query("""
                     SELECT tenant_id, mcp_server_name, tool_name, risk_tier,
                            allowed, requires_human_approval, min_clearance,
-                           allow_autonomous_agents
+                           allow_autonomous_agents, input_schema::text AS input_schema
                     FROM mcp_tool_policies
                     """,
                     (rs, rowNum) -> new McpToolRule(
@@ -91,12 +121,14 @@ public class McpAgentGuardrailService {
                             rs.getBoolean("allowed"),
                             rs.getBoolean("requires_human_approval"),
                             ClearanceLevel.valueOf(rs.getString("min_clearance")),
-                            rs.getBoolean("allow_autonomous_agents")
+                            rs.getBoolean("allow_autonomous_agents"),
+                            rs.getString("input_schema")
                     )
             );
-            rules.stream()
-                    .collect(Collectors.groupingBy(McpToolRule::tenantId))
-                    .forEach(toolRuleCache::put);
+            Map<String, List<McpToolRule>> rulesByTenant =
+                    rules.stream().collect(Collectors.groupingBy(McpToolRule::tenantId));
+            toolRuleCache.invalidateAll();
+            rulesByTenant.forEach(toolRuleCache::put);
         } catch (Exception ex) {
             log.warn("MCP policy sync skipped (DB unreachable): {}", ex.getMessage());
         }
@@ -141,6 +173,11 @@ public class McpAgentGuardrailService {
 
         // 4. Argument Injection & DLP Inspection
         String args = rawArgumentsJson != null ? rawArgumentsJson : "{}";
+        String schemaError = schemaValidator.validate(rule.inputSchema(), args);
+        if (schemaError != null) {
+            return new ToolCallVerdict.Blocked(
+                    422, "mcp_tool_schema_invalid", "Tool arguments do not match the approved input schema: " + schemaError);
+        }
         if (DANGEROUS_ARGUMENT_PATTERN.matcher(args).find()) {
             log.warn("[MCP-INJECTION-BLOCK] Blocked destructive tool arguments in traceId={} tool={}", traceId, toolName);
             return new ToolCallVerdict.Blocked(422, "mcp_malicious_tool_arguments",

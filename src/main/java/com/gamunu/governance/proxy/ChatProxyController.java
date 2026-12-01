@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.proxy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -6,6 +7,7 @@ import com.gamunu.governance.identity.VerifiedCallerIdentity;
 import com.gamunu.governance.identity.VerifiedCallerIdentity.CallerClaims;
 import com.gamunu.governance.proxy.model.ChatCompletionEnvelope;
 import com.gamunu.governance.proxy.spi.GovernanceContracts.*;
+import com.gamunu.governance.proxy.AsyncGovernanceEventSink.AuditPersistenceException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
@@ -54,6 +56,21 @@ public class ChatProxyController {
             ObjectMapper objectMapper,
             VerifiedCallerIdentity callerIdentity
     ) {
+        GamunuProperties.UpstreamConfig upstream = props.upstream();
+        if (upstream == null || upstream.defaultApiKey() == null || upstream.defaultApiKey().isBlank()) {
+            throw new IllegalStateException(
+                    "Set GAMUNU_UPSTREAM_API_KEY; caller identity tokens are never used as provider credentials.");
+        }
+        if (upstream.fallbackBaseUrl() != null && !upstream.fallbackBaseUrl().isBlank()
+                && (upstream.fallbackApiKey() == null || upstream.fallbackApiKey().isBlank())) {
+            throw new IllegalStateException(
+                    "GAMUNU_UPSTREAM_FALLBACK_API_KEY is required when a fallback provider URL is configured.");
+        }
+        if (upstream.fallbackBaseUrl() != null && !upstream.fallbackBaseUrl().isBlank()
+                && upstream.defaultApiKey().equals(upstream.fallbackApiKey())) {
+            throw new IllegalStateException(
+                    "Primary and fallback providers must use different API credentials.");
+        }
         this.props = props;
         this.policyEvaluator = policyEvaluator;
         this.streamInterceptor = streamInterceptor;
@@ -70,7 +87,6 @@ public class ChatProxyController {
     @PostMapping(value = "/chat/completions", consumes = MediaType.APPLICATION_JSON_VALUE)
     public void proxyChatCompletions(
             @RequestBody ChatCompletionEnvelope envelope,
-            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader,
             @RequestHeader(value = "X-Gamunu-Tenant", required = false) String requestedTenantId,
             HttpServletRequest servletRequest,
             HttpServletResponse servletResponse
@@ -99,17 +115,19 @@ public class ChatProxyController {
 
         if (requestedTenantId != null && !requestedTenantId.isBlank()
                 && !caller.tenantId().equals(requestedTenantId)) {
+            if (!recordAuditOrRespond(ctx, 403, elapsedMs(startNanos),
+                    "DENIED:tenant_header_mismatch", servletResponse, traceId, false)) return;
             writeJsonError(servletResponse, 403, "tenant_header_mismatch",
                     "The requested tenant does not match the authenticated caller.", traceId);
-            eventSink.recordCompletion(ctx, 403, elapsedMs(startNanos), "DENIED:tenant_header_mismatch");
             return;
         }
 
         // 1. Pre-flight governance check using verified claims and local caches
         PolicyDecision decision = policyEvaluator.evaluatePreFlight(ctx, unifiedPayload);
         if (decision instanceof PolicyDecision.Deny deny) {
+            if (!recordAuditOrRespond(ctx, deny.httpStatus(), elapsedMs(startNanos),
+                    "DENIED:" + deny.errorCode(), servletResponse, traceId, false)) return;
             writeJsonError(servletResponse, deny.httpStatus(), deny.errorCode(), deny.userSafeMessage(), traceId);
-            eventSink.recordCompletion(ctx, deny.httpStatus(), elapsedMs(startNanos), "DENIED:" + deny.errorCode());
             return;
         }
 
@@ -120,34 +138,39 @@ public class ChatProxyController {
 
         // 2. Build Upstream LLM Request
         HttpRequest upstreamRequest;
+        HttpRequest fallbackRequest;
         try {
-            String upstreamUrl = props.upstream().baseUrl().replaceAll("/+$", "") + "/v1/chat/completions";
-            String outboundAuth = resolveUpstreamAuth(authHeader);
+            String outboundAuth = resolveUpstreamAuth();
             String serializedBody = objectMapper.writeValueAsString(unifiedPayload);
-
-            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
-                    .uri(URI.create(upstreamUrl))
-                    .timeout(Duration.ofMillis(props.upstream().readTimeoutMs()))
-                    .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
-                    .header("X-Gamunu-Trace-Id", traceId)
-                    .POST(HttpRequest.BodyPublishers.ofString(serializedBody, StandardCharsets.UTF_8));
-
-            if (outboundAuth != null && !outboundAuth.isBlank()) {
-                reqBuilder.header(HttpHeaders.AUTHORIZATION, outboundAuth);
+            upstreamRequest = buildUpstreamRequest(
+                    props.upstream().baseUrl(), outboundAuth, serializedBody, traceId);
+            String fallbackUrl = props.upstream().fallbackBaseUrl();
+            if (fallbackUrl == null || fallbackUrl.isBlank()) {
+                fallbackRequest = null;
+            } else {
+                String fallbackAuth = "Bearer " + props.upstream().fallbackApiKey();
+                fallbackRequest = buildUpstreamRequest(fallbackUrl, fallbackAuth, serializedBody, traceId);
             }
-            upstreamRequest = reqBuilder.build();
         } catch (Exception ex) {
             log.error("Failed to prepare upstream request for traceId={}: {}", traceId, ex.getMessage());
+            if (!recordAuditOrRespond(ctx, 502, elapsedMs(startNanos),
+                    "UPSTREAM_REQUEST_PREPARATION_FAILED", servletResponse, traceId, false)) return;
             handleChatbotIssueGracefully(envelope.isStreaming(), servletResponse, traceId,
                     "The upstream request could not be prepared. Gamunu Governance isolated the fault (Trace: " + traceId + ").");
-            eventSink.recordCompletion(ctx, 502, elapsedMs(startNanos), "UPSTREAM_REQUEST_PREPARATION_FAILED");
             return;
         }
 
         if (!policyEvaluator.tryAcquireUpstreamPermission()) {
+            if (!recordAuditOrRespond(ctx, 503, elapsedMs(startNanos),
+                    "UPSTREAM_CAPACITY_OR_CIRCUIT_OPEN", servletResponse, traceId, false)) return;
             writeJsonError(servletResponse, 503, "upstream_capacity_or_circuit_open",
                     "The gateway is at capacity or the upstream provider is temporarily degraded.", traceId);
-            eventSink.recordCompletion(ctx, 503, elapsedMs(startNanos), "UPSTREAM_CAPACITY_OR_CIRCUIT_OPEN");
+            return;
+        }
+
+        if (!recordAuditOrRespond(ctx, 200, elapsedMs(startNanos),
+                "REQUEST_AUTHORIZED", servletResponse, traceId, false)) {
+            policyEvaluator.releaseUpstreamPermission();
             return;
         }
 
@@ -156,15 +179,21 @@ public class ChatProxyController {
         try {
             // 3. Execute & Govern Response
             if (envelope.isStreaming()) {
-                upstreamSuccessful = handleStreamingProxy(upstreamRequest, ctx, servletResponse, startNanos);
+                upstreamSuccessful = handleStreamingProxy(
+                        upstreamRequest, fallbackRequest, ctx, servletResponse, startNanos);
             } else {
-                upstreamSuccessful = handleStandardProxy(upstreamRequest, ctx, servletResponse, startNanos);
+                upstreamSuccessful = handleStandardProxy(
+                        upstreamRequest, fallbackRequest, ctx, servletResponse, startNanos);
             }
         } catch (Exception ex) {
             log.error("Upstream LLM failure for traceId={}: {}", traceId, ex.getMessage());
+            if (envelope.isStreaming()) {
+                streamInterceptor.onAbort(ctx);
+            }
+            if (!recordAuditOrRespond(ctx, 502, elapsedMs(startNanos),
+                    "UPSTREAM_EXCEPTION", servletResponse, traceId, envelope.isStreaming())) return;
             handleChatbotIssueGracefully(envelope.isStreaming(), servletResponse, traceId,
                     "The AI provider is temporarily unreachable. Gamunu Governance isolated the fault (Trace: " + traceId + ").");
-            eventSink.recordCompletion(ctx, 502, elapsedMs(startNanos), "UPSTREAM_EXCEPTION");
         } finally {
             try {
                 policyEvaluator.recordUpstreamResult(upstreamSuccessful, System.nanoTime() - upstreamStartNanos);
@@ -176,18 +205,21 @@ public class ChatProxyController {
 
     private boolean handleStreamingProxy(
             HttpRequest upstreamReq,
+            HttpRequest fallbackReq,
             GovernanceContext ctx,
             HttpServletResponse servletResponse,
             long startNanos
     ) throws Exception {
-        HttpResponse<InputStream> upstreamResp = httpClient.send(upstreamReq, HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<InputStream> upstreamResp =
+                sendStreamingWithFallback(upstreamReq, fallbackReq, ctx);
         int status = upstreamResp.statusCode();
 
         if (status >= 400) {
             upstreamResp.body().close();
+            if (!recordAuditOrRespond(ctx, status, elapsedMs(startNanos),
+                    "UPSTREAM_HTTP_" + status, servletResponse, ctx.traceId(), false)) return status < 500;
             handleChatbotIssueGracefully(true, servletResponse, ctx.traceId(),
                     "AI Provider reported an issue (HTTP " + status + "). Please retry shortly.");
-            eventSink.recordCompletion(ctx, status, elapsedMs(startNanos), "UPSTREAM_HTTP_" + status);
             return status < 500;
         }
 
@@ -201,6 +233,7 @@ public class ChatProxyController {
 
         // ---> HERE IS THE UPGRADED STREAMING & CLIENT-DISCONNECT BLOCK <---
         InputStream upstreamStream = upstreamResp.body();
+        boolean completionRecorded = false;
         try (upstreamStream;
              BufferedReader reader = new BufferedReader(new InputStreamReader(upstreamStream, StandardCharsets.UTF_8))) {
 
@@ -210,6 +243,12 @@ public class ChatProxyController {
                     String rawData = line.substring(6);
 
                     if ("[DONE]".equals(rawData.trim())) {
+                        if (!recordAuditOrRespond(ctx, status, elapsedMs(startNanos), "STREAM_SUCCESS",
+                                servletResponse, ctx.traceId(), true)) {
+                            streamInterceptor.onAbort(ctx);
+                            return false;
+                        }
+                        completionRecorded = true;
                         String tail = streamInterceptor.onComplete(ctx);
                         if (tail != null && !tail.isEmpty()) {
                             writeToClientOrAbort(out, tail);
@@ -228,44 +267,100 @@ public class ChatProxyController {
             // Browser/chatbot closed connection mid-stream.
             // Try-with-resources closes upstreamStream immediately, stopping LLM token billing!
             log.info("Client disconnected mid-stream; aborted upstream LLM generation for traceId={}", ctx.traceId());
-            eventSink.recordCompletion(ctx, status, elapsedMs(startNanos), "CLIENT_DISCONNECTED");
+            streamInterceptor.onAbort(ctx);
+            recordAuditOrRespond(ctx, status, elapsedMs(startNanos), "CLIENT_DISCONNECTED",
+                    servletResponse, ctx.traceId(), true);
             return status < 500;
         } catch (IOException upstreamDropped) {
             // Upstream LLM provider cut the stream unexpectedly mid-response
             log.warn("Upstream stream dropped mid-response for traceId={}: {}", ctx.traceId(), upstreamDropped.getMessage());
+            streamInterceptor.onAbort(ctx);
             injectMidStreamAlert(out, ctx.traceId(),
                     "Connection to the AI provider was interrupted mid-response. Please retry.");
-            eventSink.recordCompletion(ctx, 502, elapsedMs(startNanos), "UPSTREAM_STREAM_DROPPED");
+            recordAuditOrRespond(ctx, 502, elapsedMs(startNanos), "UPSTREAM_STREAM_DROPPED",
+                    servletResponse, ctx.traceId(), true);
             return false;
         }
 
-        eventSink.recordCompletion(ctx, status, elapsedMs(startNanos), "STREAM_SUCCESS");
+        if (!completionRecorded) {
+            if (!recordAuditOrRespond(ctx, status, elapsedMs(startNanos), "STREAM_SUCCESS",
+                    servletResponse, ctx.traceId(), true)) {
+                streamInterceptor.onAbort(ctx);
+                return false;
+            }
+            String tail = streamInterceptor.onComplete(ctx);
+            if (tail != null && !tail.isEmpty()) {
+                try {
+                    writeToClientOrAbort(out, tail);
+                } catch (ClientDisconnectedException clientDisconnected) {
+                    streamInterceptor.onAbort(ctx);
+                    recordAuditOrRespond(ctx, status, elapsedMs(startNanos), "CLIENT_DISCONNECTED",
+                            servletResponse, ctx.traceId(), true);
+                    return status < 500;
+                }
+            }
+        }
         return true;
     }
 
     private boolean handleStandardProxy(
             HttpRequest upstreamReq,
+            HttpRequest fallbackReq,
             GovernanceContext ctx,
             HttpServletResponse servletResponse,
             long startNanos
     ) throws Exception {
-        HttpResponse<String> upstreamResp = httpClient.send(upstreamReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        HttpResponse<String> upstreamResp =
+                sendStandardWithFallback(upstreamReq, fallbackReq, ctx);
         int status = upstreamResp.statusCode();
 
         if (status >= 400) {
+            if (!recordAuditOrRespond(ctx, status, elapsedMs(startNanos),
+                    "UPSTREAM_HTTP_" + status, servletResponse, ctx.traceId(), false)) return status < 500;
             handleChatbotIssueGracefully(false, servletResponse, ctx.traceId(),
                     "AI Provider returned HTTP " + status + ". Logged under Trace ID: " + ctx.traceId());
-            eventSink.recordCompletion(ctx, status, elapsedMs(startNanos), "UPSTREAM_HTTP_" + status);
             return status < 500;
         }
 
         String governedBody = streamInterceptor.onStandardResponse(ctx, upstreamResp.body());
+        if (!recordAuditOrRespond(ctx, status, elapsedMs(startNanos), "SUCCESS",
+                servletResponse, ctx.traceId(), false)) return false;
         servletResponse.setStatus(status);
         servletResponse.setContentType(MediaType.APPLICATION_JSON_VALUE);
         servletResponse.getOutputStream().write(governedBody.getBytes(StandardCharsets.UTF_8));
         servletResponse.getOutputStream().flush();
-        eventSink.recordCompletion(ctx, status, elapsedMs(startNanos), "SUCCESS");
         return true;
+    }
+
+    private boolean recordAuditOrRespond(
+            GovernanceContext ctx,
+            int status,
+            long latencyMs,
+            String outcome,
+            HttpServletResponse response,
+            String traceId,
+            boolean streaming
+    ) throws Exception {
+        try {
+            String auditOutcome = Boolean.parseBoolean(ctx.attributes().get("providerFailoverUsed"))
+                    ? outcome + ":FALLBACK_PROVIDER"
+                    : outcome;
+            eventSink.recordCompletion(ctx, status, latencyMs, auditOutcome);
+            return true;
+        } catch (AuditPersistenceException ex) {
+            log.error("Audit append unavailable for traceId={}; refusing request completion", traceId, ex);
+            if (response.isCommitted()) {
+                if (streaming) {
+                    injectMidStreamAlert(response.getOutputStream(), traceId,
+                            "Governance could not confirm durable audit persistence.");
+                }
+                return false;
+            }
+            response.setHeader("Retry-After", "1");
+            writeJsonError(response, 503, "audit_unavailable",
+                    "The governance audit service is temporarily unavailable. Retry the request.", traceId);
+            return false;
+        }
     }
 
     /**
@@ -332,11 +427,84 @@ public class ChatProxyController {
         resp.getOutputStream().flush();
     }
 
-    private String resolveUpstreamAuth(String incomingAuth) {
-        if (props.upstream().defaultApiKey() != null && !props.upstream().defaultApiKey().isBlank()) {
-            return "Bearer " + props.upstream().defaultApiKey();
+    private String resolveUpstreamAuth() {
+        return "Bearer " + props.upstream().defaultApiKey();
+    }
+
+    private HttpRequest buildUpstreamRequest(
+            String baseUrl,
+            String authorization,
+            String serializedBody,
+            String traceId
+    ) {
+        String upstreamUrl = baseUrl.replaceAll("/+$", "") + "/v1/chat/completions";
+        HttpRequest.Builder request = HttpRequest.newBuilder()
+                .uri(URI.create(upstreamUrl))
+                .timeout(Duration.ofMillis(props.upstream().readTimeoutMs()))
+                .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .header("X-Gamunu-Trace-Id", traceId)
+                .POST(HttpRequest.BodyPublishers.ofString(serializedBody, StandardCharsets.UTF_8));
+        if (authorization != null && !authorization.isBlank()) {
+            request.header(HttpHeaders.AUTHORIZATION, authorization);
         }
-        return incomingAuth;
+        return request.build();
+    }
+
+    private HttpResponse<InputStream> sendStreamingWithFallback(
+            HttpRequest primary,
+            HttpRequest fallback,
+            GovernanceContext context
+    ) throws IOException, InterruptedException {
+        HttpResponse<InputStream> response;
+        try {
+            response = httpClient.send(primary, HttpResponse.BodyHandlers.ofInputStream());
+        } catch (IOException primaryFailure) {
+            if (fallback == null) {
+                throw primaryFailure;
+            }
+            log.warn("Primary AI provider connection failed; trying configured fallback for traceId={}",
+                    context.traceId());
+            context.attributes().put("providerFailoverUsed", "true");
+            return httpClient.send(fallback, HttpResponse.BodyHandlers.ofInputStream());
+        }
+        if (fallback != null && isRetryableProviderStatus(response.statusCode())) {
+            response.body().close();
+            log.warn("Primary AI provider returned HTTP {}; trying configured fallback for traceId={}",
+                    response.statusCode(), context.traceId());
+            context.attributes().put("providerFailoverUsed", "true");
+            return httpClient.send(fallback, HttpResponse.BodyHandlers.ofInputStream());
+        }
+        return response;
+    }
+
+    private HttpResponse<String> sendStandardWithFallback(
+            HttpRequest primary,
+            HttpRequest fallback,
+            GovernanceContext context
+    ) throws IOException, InterruptedException {
+        HttpResponse<String> response;
+        try {
+            response = httpClient.send(primary, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        } catch (IOException primaryFailure) {
+            if (fallback == null) {
+                throw primaryFailure;
+            }
+            log.warn("Primary AI provider connection failed; trying configured fallback for traceId={}",
+                    context.traceId());
+            context.attributes().put("providerFailoverUsed", "true");
+            return httpClient.send(fallback, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        }
+        if (fallback != null && isRetryableProviderStatus(response.statusCode())) {
+            log.warn("Primary AI provider returned HTTP {}; trying configured fallback for traceId={}",
+                    response.statusCode(), context.traceId());
+            context.attributes().put("providerFailoverUsed", "true");
+            return httpClient.send(fallback, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        }
+        return response;
+    }
+
+    private boolean isRetryableProviderStatus(int status) {
+        return status == 429 || status >= 500;
     }
 
     private long elapsedMs(long startNanos) {

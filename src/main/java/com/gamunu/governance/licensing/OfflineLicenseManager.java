@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.licensing;
 
 import com.gamunu.governance.audit.CryptoUtils;
@@ -8,6 +9,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
 
 import java.nio.charset.StandardCharsets;
 import java.security.PublicKey;
@@ -31,7 +33,7 @@ public class OfflineLicenseManager {
             String keyId,
             String customerName,
             int maxSeats,
-            Set<String> enabledFeatures, // e.g., ["MCP_GOVERNANCE", "ML_REDACTION", "SIEM_EXPORT"]
+            Set<String> features,
             Instant expiresAt
     ) {}
 
@@ -71,7 +73,18 @@ public class OfflineLicenseManager {
                     LicenseStatus.EVALUATION_MODE,
                     "Local Evaluation",
                     25,
-                    Set.of("CORE_PROXY", "AUDIT_CHAIN", "MCP_GOVERNANCE"),
+                    Set.of(
+                            "CORE_PROXY",
+                            "AUDIT_CHAIN",
+                            "MCP_GOVERNANCE",
+                            "MCP_AGENT_CONTROL",
+                            "OIDC_ABAC_GUARD",
+                            "STREAMING_PII_REDACTION",
+                            "SHADOW_AI_INVENTORY",
+                            "DRIFT_AND_BIAS_MONITOR",
+                            "REGULATORY_COMPLIANCE_MAPPER",
+                            "AIRGAPPED_SUPPORT_BUNDLE"
+                    ),
                     "Running in Evaluation Mode. Provide GAMUNU_LICENSE_TOKEN for commercial entitlements."
             );
             log.info("[LICENSING] {}", currentState.message());
@@ -86,7 +99,35 @@ public class OfflineLicenseManager {
             }
 
             String jsonPayload = new String(Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8);
-            LicensePayload payload = objectMapper.readValue(jsonPayload, LicensePayload.class);
+            JsonNode claims = objectMapper.readTree(jsonPayload);
+            if (claims == null || !claims.isObject()) {
+                throw new IllegalArgumentException("License payload must be a JSON object");
+            }
+            JsonNode featureClaims = claims.has("features")
+                    ? claims.get("features")
+                    : claims.get("enabledFeatures");
+            if (featureClaims == null || !featureClaims.isArray()) {
+                throw new IllegalArgumentException("License payload must contain a features array");
+            }
+            Set<String> features = new java.util.LinkedHashSet<>();
+            for (JsonNode feature : featureClaims) {
+                if (!feature.isString() || feature.asString().isBlank()) {
+                    throw new IllegalArgumentException("License features must be non-empty strings");
+                }
+                features.add(feature.asString().trim());
+            }
+            LicensePayload payload = new LicensePayload(
+                    claims.path("licenseId").asString(),
+                    claims.path("keyId").asString(),
+                    claims.path("customerName").asString(),
+                    claims.path("maxSeats").asInt(),
+                    Set.copyOf(features),
+                    Instant.parse(claims.path("expiresAt").asString())
+            );
+            if (payload.licenseId().isBlank() || payload.keyId().isBlank()
+                    || payload.customerName().isBlank() || payload.maxSeats() <= 0) {
+                throw new IllegalArgumentException("License payload is missing required claims");
+            }
 
             PublicKey verifyKey = trustedVendorKeys.get(payload.keyId());
             if (verifyKey == null || !CryptoUtils.verifyEd25519(parts[0], parts[1], verifyKey)) {
@@ -111,13 +152,13 @@ public class OfflineLicenseManager {
             Instant now = Instant.now();
             if (now.isBefore(payload.expiresAt())) {
                 currentState = new LicenseState(LicenseStatus.VALID, payload.customerName(),
-                        payload.maxSeats(), payload.enabledFeatures(), "Commercial license active.");
+                        payload.maxSeats(), payload.features(), "Commercial license active.");
                 log.info("[LICENSING] Validated enterprise license for '{}' (seats={})",
                         payload.customerName(), payload.maxSeats());
             } else if (now.isBefore(payload.expiresAt().plus(GRACE_PERIOD_DAYS, ChronoUnit.DAYS))) {
                 // Fail-Open Grace Period: NEVER take down customer production traffic on expiry!
                 currentState = new LicenseState(LicenseStatus.GRACE_PERIOD, payload.customerName(),
-                        payload.maxSeats(), payload.enabledFeatures(),
+                        payload.maxSeats(), payload.features(),
                         "License expired on " + payload.expiresAt() + ". Running in 14-day Fail-Open Grace Period.");
                 log.warn("[LICENSING-GRACE] {}", currentState.message());
             } else {

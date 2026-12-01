@@ -83,8 +83,8 @@ API keys in the release record.
 | Separate companies | Database tables and request paths are tenant-aware; verified JWT `gamunu_tenant` claims scope policy checks and tenant APIs. Sensitive control, approval, audit, and lifecycle operations have reviewer/tenant checks. There is no tenant provisioning/admin API or self-service setup. | Implement tenant creation and test isolation across every route/background job. Prefer a separate customer deployment/database until shared-tenant boundaries are proven. |
 | Seats / users | The license generator has a `maxSeats` value and the license manager can expose it. The application does not count or reject users when a seat limit is exceeded. | Implement a defined seat-counting rule, enforcement at the right boundary, license status handling, and tests. Until then, seat counts are contractual/manual only, not a technical lock. |
 | Tenant limit | The sample generator includes `maxTenants`, but the runtime license payload/state does not enforce it. There is no tenant provisioning flow. | Implement tenant entitlement checks and auditable provisioning before quoting an enforced limit. |
-| Commercial license issuance | The example generator contains vendor signing-key material in source code. Treat that key as compromised. The example is not an approved production key-management workflow. | Remove/rotate the exposed key; generate a new vendor key in approved offline/HSM/KMS custody; rotate the public verification key in the application; then test issue/verify/revoke/renew end to end. Do not use the checked-in generator for customer licenses. |
-| Commercial entitlement enforcement | The license manager checks a token at startup and has a local revocation table, but the application does not enforce all advertised entitlements. In particular, feature/seat/tenant/RPM claims are not a complete runtime gate. | Define fail-open/fail-closed behavior with product/security, implement and test the entitlements, and define a secure revocation/update procedure. |
+| Commercial license issuance | The CLI requires signing keys from environment variables and supports the runtime's `features`/`enabledFeatures` claims, but its customer values are hardcoded examples and it prints the token to stdout. This is not a license portal or an approved end-to-end issuance and delivery process. Any private key previously committed remains compromised. | Rotate/revoke any historically exposed key, use approved protected key custody, review customer claims before signing, and deliver outputs through a protected workflow. Test issue/verify/revoke/renew end to end. |
+| Commercial entitlement enforcement | Runtime signature, revocation, expiry/grace, and selected feature API checks exist for MCP, inventory, compliance, and support bundles. Seat, tenant-count, deployment-mode, edition, and licensed RPM claims are not enforced; feature gates do not cover every API. | Define and implement any contracted limits, document exactly which routes are gated, and test enforcement and post-expiry behavior before making broader entitlement promises. |
 | Admin security | The global security chain requires authentication, while sensitive actions apply endpoint-specific reviewer/admin roles and tenant checks. Some operational endpoints, such as the support bundle, do not have a dedicated support-role check. | Map reviewer and telemetry-ingestor roles from trusted IdP claims; verify authorization for each endpoint and add a support-role boundary if customer requirements demand it. |
 | Production readiness | The Kubernetes YAML is illustrative and has configuration that needs correction; the container build skips tests. Some architecture claims are aspirational rather than implemented. | Treat security review, corrected deployment configuration, passing tests/scans, backups/restore, and a customer-like acceptance test as release gates. |
 
@@ -217,10 +217,11 @@ configuration; do not commit real values in Git or include them in this guide:
 | `GAMUNU_UPSTREAM_API_KEY` | Optional configured default provider credential. Keep it secret. |
 | `GAMUNU_MCP_SERVERS_<NAME>_URL` and optional bearer token | Only for a trusted MCP server that this deployment needs. Verify Spring relaxed property binding against the actual deployment configuration. |
 
-If configuring a commercial license, stop and complete the signing-key and
-entitlement blockers in section 3 first. The runtime reads
-`GAMUNU_LICENSE_TOKEN` and `GAMUNU_LICENSE_PUBLIC_KEY_V1_B64`, but setting those
-variables does not make seat, tenant, feature, or throughput limits enforced.
+If configuring a commercial license, review the signing-key and entitlement
+blockers in section 3 first. The runtime reads `GAMUNU_LICENSE_TOKEN` and
+`GAMUNU_LICENSE_PUBLIC_KEY_V1_B64`. Selected APIs check feature claims, but
+setting these variables does not enforce seat, tenant-count, deployment-mode,
+edition, or throughput limits.
 
 ### 5.4 Deploy and verify
 
@@ -244,13 +245,13 @@ After deployment, the customer/operator should:
 6. Test expected denials: invalid/expired JWT, unknown tenant, disallowed
    corporate email domain, and applicable model policy.
 7. If using MCP, confirm the configured server name, `tools/list` filtering,
-   allowed and denied tools, and approval behavior. The current approval route
-   records an approve/reject decision; it does not execute a pending tool call
-   after approval.
+   allowed and denied tools, the approved input schema, and approval behavior.
+   A reviewer approval submits the saved action once; check the MCP server if
+   the gateway reports `EXECUTION_UNKNOWN`.
 8. Restrict management, support-bundle, and metrics endpoints to authorized
-   operators and private networks. The support-bundle endpoint requires
-   authentication but has no tenant-specific authorization check in the
-   current controller; do not expose it broadly.
+   operators and private networks. The support-bundle endpoint requires a
+   governance reviewer and the matching license feature; it remains a
+   deployment-wide diagnostic export.
 
 ## 6. Company isolation and seats: what to tell the customer
 

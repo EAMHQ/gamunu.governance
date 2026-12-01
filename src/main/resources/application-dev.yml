@@ -1,6 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
 server:
   address: 127.0.0.1
 
 gamunu:
   setup:
     guided-mode: true
+  upstream:
+    base-url: ${GAMUNU_UPSTREAM_BASE_URL:https://api.openai.com}
+    fallback-base-url: ${GAMUNU_UPSTREAM_FALLBACK_URL:}
+    fallback-api-key: ${GAMUNU_UPSTREAM_FALLBACK_API_KEY:}
+    default-api-key: ${GAMUNU_UPSTREAM_API_KEY:}
+    connect-timeout-ms: 3000
+    read-timeout-ms: 60000
+  audit:
+    checkpoint-directory: ${java.io.tmpdir}/gamunu-audit-checkpoints
+    allow-ephemeral-signing: true

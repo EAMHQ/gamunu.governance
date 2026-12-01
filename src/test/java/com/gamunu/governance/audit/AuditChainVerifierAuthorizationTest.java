@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.audit;
 
 import com.gamunu.governance.identity.VerifiedCallerIdentity;
@@ -13,6 +14,7 @@ import java.util.Optional;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.time.Instant;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -20,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
+import static org.mockito.ArgumentMatchers.any;
 
 class AuditChainVerifierAuthorizationTest {
 
@@ -70,7 +73,7 @@ class AuditChainVerifierAuthorizationTest {
     void reportsInvalidCheckpointSignatureAsBrokenChain() {
         Map<String, Object> row = firstAuditRow("not-a-valid-signature");
         when(jdbcTemplate.queryForList(anyString(), eq("tenant-a"))).thenReturn(List.of(row));
-        when(auditSink.verifyCheckpoint(anyString(), anyString())).thenReturn(false);
+        when(auditSink.verifyCheckpoint(anyString(), anyString(), anyString())).thenReturn(false);
 
         AuditChainVerifier signedVerifier = new AuditChainVerifier(jdbcTemplate, callerIdentity, auditSink);
         AuditChainVerifier.VerificationReport report = signedVerifier.verifyTenantChainForReport("tenant-a");
@@ -79,20 +82,84 @@ class AuditChainVerifierAuthorizationTest {
         assertEquals(1L, report.brokenAtSeqNum());
         verify(auditSink).verifyCheckpoint(
                 eq("tenant-a:1:" + row.get("entry_hash")),
-                eq("not-a-valid-signature"));
+                eq("not-a-valid-signature"),
+                eq("legacy-v1"));
     }
 
     @Test
     void acceptsCheckpointWhenSignatureVerifierConfirmsIt() {
         Map<String, Object> row = firstAuditRow("valid-signature");
         when(jdbcTemplate.queryForList(anyString(), eq("tenant-a"))).thenReturn(List.of(row));
-        when(auditSink.verifyCheckpoint(anyString(), anyString())).thenReturn(true);
+        when(auditSink.verifyCheckpoint(anyString(), anyString(), anyString())).thenReturn(true);
 
         AuditChainVerifier signedVerifier = new AuditChainVerifier(jdbcTemplate, callerIdentity, auditSink);
         AuditChainVerifier.VerificationReport report = signedVerifier.verifyTenantChainForReport("tenant-a");
 
         assertTrue(report.intact());
         assertEquals(1L, report.recordsVerified());
+    }
+
+    @Test
+    void verifiesV2CanonicalFieldsIncludingPrivacyMode() {
+        Map<String, Object> row = v2AuditRow();
+        when(jdbcTemplate.queryForList(anyString(), eq("tenant-a"))).thenReturn(List.of(row));
+        when(auditSink.verifyCheckpoint(
+                anyString(), anyLong(), anyString(), any(Instant.class), anyString(), anyString()))
+                .thenReturn(true);
+        AuditCheckpointAnchor anchor = mock(AuditCheckpointAnchor.class);
+        when(anchor.isConfigured()).thenReturn(true);
+        when(anchor.readForTenant("tenant-a")).thenReturn(Map.of(1L,
+                new AuditCheckpointAnchor.SignedCheckpoint(
+                        "tenant-a", 1L, Instant.parse("2026-12-01T00:00:00.123456Z"),
+                        (String) row.get("entry_hash"), "test-key", "valid-signature")));
+
+        AuditChainVerifier signedVerifier =
+                new AuditChainVerifier(jdbcTemplate, callerIdentity, auditSink, anchor);
+        assertTrue(signedVerifier.verifyTenantChainForReport("tenant-a").intact());
+
+        row.put("privacy_mode", "ENCRYPTED_FULL");
+        assertFalse(signedVerifier.verifyTenantChainForReport("tenant-a").intact());
+    }
+
+    private Map<String, Object> v2AuditRow() {
+        String auditId = "00000000-0000-0000-0000-000000000002";
+        Instant occurredAt = Instant.parse("2026-12-01T00:00:00.123456Z");
+        String traceId = "trace-v2";
+        String subjectId = "subject-a";
+        String model = "test-model";
+        String eventType = "GOVERNANCE_DECISION";
+        int status = 200;
+        long latencyMs = 12L;
+        String outcome = "SUCCESS";
+        String riskTags = "LOW_RISK";
+        String privacyMode = "METADATA_ONLY";
+        String payloadDigest = CryptoUtils.sha256Hex(traceId + ":" + model + ":" + outcome);
+        String previousHash = HashChainedAuditSink.GENESIS_HASH;
+        String entryHash = CryptoUtils.sha256Hex(HashChainedAuditSink.canonicalBytesV2(
+                "tenant-a", 1L, occurredAt, auditId, traceId, subjectId, model, eventType,
+                status, latencyMs, outcome, riskTags, privacyMode, payloadDigest, previousHash));
+
+        Map<String, Object> row = new HashMap<>();
+        row.put("audit_id", auditId);
+        row.put("tenant_id", "tenant-a");
+        row.put("seq_num", 1L);
+        row.put("hash_version", 2);
+        row.put("checkpoint_key_id", "test-key");
+        row.put("occurred_at", java.sql.Timestamp.from(occurredAt));
+        row.put("event_type", eventType);
+        row.put("trace_id", traceId);
+        row.put("subject_id", subjectId);
+        row.put("model", model);
+        row.put("upstream_status", status);
+        row.put("latency_ms", latencyMs);
+        row.put("outcome", outcome);
+        row.put("risk_tags", riskTags);
+        row.put("privacy_mode", privacyMode);
+        row.put("payload_digest", payloadDigest);
+        row.put("prev_hash", previousHash);
+        row.put("entry_hash", entryHash);
+        row.put("checkpoint_sig", "valid-signature");
+        return row;
     }
 
     private Map<String, Object> firstAuditRow(String checkpointSignature) {
@@ -114,6 +181,8 @@ class AuditChainVerifierAuthorizationTest {
         row.put("audit_id", auditId);
         row.put("tenant_id", "tenant-a");
         row.put("seq_num", 1L);
+        row.put("hash_version", 1);
+        row.put("checkpoint_key_id", "legacy-v1");
         row.put("trace_id", traceId);
         row.put("subject_id", subjectId);
         row.put("model", model);

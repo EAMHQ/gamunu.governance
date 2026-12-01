@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -8,7 +9,7 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 
-@SpringBootTest
+@SpringBootTest(properties = "gamunu.upstream.default-api-key=test-provider-key")
 @ActiveProfiles("dev")
 class GamunuGovernanceApplicationTests {
 

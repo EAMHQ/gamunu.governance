@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # ==============================================================================
 # Stage 1: Build JAR & CycloneDX SBOM
 # ==============================================================================
@@ -9,6 +10,7 @@ RUN apk add --no-cache maven
 
 # Cache dependencies first for fast incremental builds
 COPY pom.xml .
+COPY LICENSE NOTICE ./
 RUN mvn dependency:go-offline -B
 
 # Copy source & Flyway migrations, then build executable JAR + target/bom.json
@@ -27,11 +29,16 @@ RUN apk add --no-cache curl && rm -rf /var/cache/apk/*
 RUN addgroup -g 10001 -S gamunu && \
     adduser -u 10001 -S gamunu -G gamunu
 
+RUN mkdir -p /var/lib/gamunu/audit-checkpoints && \
+    chown -R 10001:10001 /var/lib/gamunu
+
 WORKDIR /app
 
 # Copy compiled artifact and CycloneDX SBOM from builder stage
 COPY --from=builder --chown=10001:10001 /workspace/target/*.jar /app/gamunu-governance.jar
 COPY --from=builder --chown=10001:10001 /workspace/target/bom.json /app/sbom/bom.json
+COPY --from=builder --chown=10001:10001 /workspace/LICENSE /workspace/NOTICE /app/licenses/
+COPY --from=builder --chown=10001:10001 /workspace/THIRD_PARTY_LICENSES.md /app/licenses/
 
 # Drop all root privileges permanently
 USER 10001:10001

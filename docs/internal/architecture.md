@@ -48,7 +48,11 @@ In the diagram, the identity provider validates tokens through Spring Security's
 | Build and supply chain | Maven Wrapper, Spring Boot Maven plugin, CycloneDX Maven plugin for JSON/XML SBOM output. |
 | Packaging/deployment | Multi-stage Docker image, PostgreSQL Docker Compose service for local use, and a Kubernetes reference manifest. |
 
-`gamunu.deployment-mode` accepts `GATEWAY` or `SIDECAR`, but no distinct sidecar runtime path is apparent in the current Java code. Similarly, `fallback-base-url` is configured but the chat proxy currently sends requests only to `base-url`.
+`gamunu.deployment-mode` accepts `GATEWAY` or `SIDECAR`, but `SIDECAR` does
+not select a distinct runtime. The chat proxy uses `fallback-base-url` after a
+primary network failure, HTTP 429, or HTTP 5xx response. A configured fallback
+must have its own non-empty API key, different from the primary provider key.
+Caller OIDC tokens are not forwarded to either provider.
 
 ## 4. Main data flows
 
@@ -98,10 +102,10 @@ sequenceDiagram
             R-->>P: Processed response
             P-->>C: JSON response
         end
-        P->>Q: Queue outcome, latency and trace context
+        P->>Q: Queue outcome and wait for durable acknowledgement
         P->>E: Record breaker result and release bulkhead
     end
-    Q->>A: Persist queued event off request thread
+    Q->>A: Persist batch on audit worker
     A->>DB: Append hash-linked audit row
     A->>DB: Update matching AI asset telemetry
     A->>Cache: Record drift/fairness observation in memory
@@ -111,10 +115,10 @@ Key details:
 
 1. `SecurityConfig` authenticates requests before application controllers (except explicitly permitted paths). `ChatProxyController` parses the request into `ChatCompletionEnvelope`, keeps unknown top-level JSON fields, builds a trace ID, and creates a governance context.
 2. The injected `PolicyEvaluator` is the primary `SelfHealingPolicyEngine`, rather than the baseline fallback lambda in `DefaultGovernanceHooks`. It reads authenticated JWT claims, resolves tenant and model policy from `TenantPolicyCache`, checks caller and model controls, and mutates the payload when a policy reroutes a model.
-3. `InboundPromptSanitizer` examines string message content. Critical cloud/API credentials cause a denial; other detected PII is replaced when the resolved policy enables redaction.
-4. Upstream calls use `HttpClient`. A configured default upstream key takes precedence; otherwise, the proxy may use the incoming authorization header. The configured upstream URL is `base-url` plus `/v1/chat/completions`.
-5. For streamed responses, `SlidingWindowStreamRedactor` inspects supported JSON event payloads and holds a 48-character tail across chunks before emitting. For standard JSON responses, it inspects string `message.content` and text parts in `message.content` arrays. Unsupported response shapes are passed through with a warning to preserve provider compatibility.
-6. `AsyncGovernanceEventSink` queues completion events to a bounded in-memory queue, then delegates to `HashChainedAuditSink` on a virtual-thread worker. Queue saturation increments a dropped-event counter and logs a warning rather than blocking the request.
+3. `InboundPromptSanitizer` examines string and structured text values in chat messages, multimodal text parts, and function/tool arguments. Critical cloud/API credentials cause a denial; other detected PII is replaced when the resolved policy enables redaction.
+4. Upstream calls use `HttpClient`. A configured default upstream key takes precedence; otherwise, the proxy may use the incoming authorization header. A configured fallback is tried after primary network errors, HTTP 429, or HTTP 5xx responses. The configured upstream URL is `base-url` plus `/v1/chat/completions`.
+5. For streamed responses, `SlidingWindowStreamRedactor` inspects content, text, refusal, and tool-argument fields and holds a 48-character tail per field across chunks before emitting. For standard JSON responses, it inspects message content and text parts. An uninspectable response raises an error rather than returning raw content.
+6. `AsyncGovernanceEventSink` queues events to a bounded in-memory queue and delegates to `HashChainedAuditSink` on a virtual-thread worker. The request thread waits for durable acknowledgement; queue saturation, persistence failure, or timeout raises an audit error instead of returning success.
 
 The context passed by `ChatProxyController` uses the verified JWT tenant and subject. An optional `X-Gamunu-Tenant` header must match the verified tenant or the request is rejected; the request body's `user` is provider payload data, not caller identity.
 
@@ -174,7 +178,7 @@ flowchart TD
     MC --> Audit
 ```
 
-The request header `X-Gamunu-Mcp-Server` selects a configured server name, not a client-provided URL. For `tools/list`, the controller fetches the configured server's list and filters it using tenant rules and caller clearance. For `tools/call`, the guardrail service applies a per-session call cap, default-deny allowlisting, clearance checks, simple destructive-command pattern detection, and credential scanning. A rule requiring human approval stores a pending approval row and returns HTTP 202 without forwarding the tool call. Otherwise, sanitized arguments are forwarded.
+The request header `X-Gamunu-Mcp-Server` selects a configured server name, not a client-provided URL. For `tools/list`, the controller fetches the configured server's list and filters it using tenant rules and caller clearance. For `tools/call`, the guardrail service applies a per-session call cap, default-deny allowlisting, clearance checks, the tool's administrator-approved JSON Schema, simple destructive-command pattern detection, and credential scanning. A rule requiring human approval stores a pending approval row and returns HTTP 202 without forwarding the tool call. A reviewer approval atomically claims the pending row, records authorization, and sends the stored sanitized arguments to the configured server once. A network or audit ambiguity is marked `EXECUTION_UNKNOWN`; it is not retried automatically.
 
 ### 4.4 Audit, telemetry, inventory, and compliance
 
@@ -206,7 +210,7 @@ flowchart LR
     Reports --> Verify
 ```
 
-Audit rows are keyed by tenant and sequence number. Each record links to the previous hash; the sink signs the first and each 100th record with Ed25519. The database migration installs a trigger preventing audit-row updates and deletes. The verification API recomputes the SHA-256 chain, checks sequence continuity and `prev_hash` links, and verifies checkpoint signatures using the configured public key. If the matching verification key is unavailable, signed checkpoints fail verification.
+Audit appends use a per-tenant `audit_chain_heads` row locked with `SELECT ... FOR UPDATE`, with the audit rows and updated head committed in one transaction. This serializes writers across JVMs; groups of events for a tenant share one transaction. New records use deterministic, length-prefixed UTF-8 fields (`hash_version=2`) including the stored timestamp and privacy mode. Pre-V8 records retain the legacy verifier path. New batch tails are Ed25519-signed with a key ID and written create-only to the configured external checkpoint directory before the app acknowledges persistence. The verifier compares database records with those external anchors and detects missing or mismatched anchors. The directory must be persistent and independently administered; a local container filesystem does not protect against an administrator who can alter both stores. V8 blocks `TRUNCATE`; V9 tracks in-flight chat/MCP actions with renewable leases and records `AUDIT_GAP` after an owner disappears without a terminal record; V10 adds MCP argument schemas. Earlier migrations block audit row updates/deletes. The external anchor is not a WORM guarantee, and V8 does not retroactively anchor legacy rows.
 
 The audit sink updates matching AI asset aggregate telemetry and records a live observation for the drift monitor. The monitor batches in-memory counters and runs every ten seconds to compare latency/refusal observations with stored baselines and create alerts. The compliance mapper combines tenant configuration, policy/tool counts, audit-chain verification, inventory lifecycle, and unacknowledged alerts into a summary and risk register.
 
@@ -216,10 +220,10 @@ The audit sink updates matching AI asset aggregate telemetry and records a live 
 | --- | --- | --- |
 | `POST /v1/chat/completions` | `ChatProxyController` | Governed OpenAI-compatible proxy, standard JSON or SSE. |
 | `POST /v1/mcp/proxy` | `McpGovernanceController` | MCP JSON-RPC tools/list and tools/call gateway. |
-| `POST /api/v1/mcp/approvals/{approvalId}/decision` | `McpGovernanceController` | Record a tenant-scoped approval or rejection. |
+| `POST /api/v1/mcp/approvals/{approvalId}/decision` | `McpGovernanceController` | Record a tenant-scoped reviewer decision and execute an approved MCP action. |
 | `POST /api/v1/control/chatbots/state` | `ChatbotControlController` | Persist chatbot state / reroute model and refresh policy cache. |
 | `GET /api/v1/audit/verify/{tenantId}` | `AuditChainVerifier` | Verify sequence and hash-chain integrity. |
-| `GET /api/v1/ops/support-bundle` | `SupportBundleController` | Download a ZIP of selected runtime diagnostics. |
+| `GET /api/v1/ops/support-bundle` | `SupportBundleController` | Download a reviewer-authorized, feature-gated ZIP of selected runtime diagnostics. |
 | `/api/v1/inventory/**` | `AiInventoryController` | List assets, factsheets, and update lifecycle metadata. |
 | `/api/v1/compliance/**` | Compliance controllers | Posture, risk register, alerts, acknowledgement, and sample evaluation. |
 | `/api/v1/dev/token` | `DevTokenController` | Local guided-mode token minting; controller is conditional on guided mode. |
@@ -238,6 +242,9 @@ Flyway applies `src/main/resources/db/migration` on startup. PostgreSQL is the s
 | `V3__audit_chain_and_licensing.sql` | Tenant audit mode; `audit_events`, append-only trigger, indexes; `license_revocations`. | `HashChainedAuditSink`, `AuditChainVerifier`, `OfflineLicenseManager`. |
 | `V4__mcp_agent_governance.sql` | `mcp_tool_policies`, `agent_action_approvals`, initial tool rules. | `McpAgentGuardrailService`, `McpGovernanceController`. |
 | `V7__mcp_autonomous_agent_control.sql` | Per-tool `allow_autonomous_agents` setting; defaults to `TRUE` to preserve existing behavior. | `McpAgentGuardrailService`. |
+| `V8__transactional_audit_chain_heads.sql` | Transactional per-tenant chain heads, hash version/key metadata, and `TRUNCATE` guard. | `HashChainedAuditSink`, `AuditChainVerifier`. |
+| `V9__audit_inflight_request_leases.sql` | In-flight chat/MCP action lease table for recovery gap markers. | `HashChainedAuditSink`. |
+| `V10__mcp_tool_input_schemas.sql` | Per-tool JSON Schema column and schemas for the initial example tools. | `McpAgentGuardrailService`, `McpToolSchemaValidator`. |
 | `V5__ai_inventory_and_factsheets.sql` | `ai_assets`, tenant model-enforcement flag, initial production asset. | `AiInventoryService`, lifecycle gate, audit telemetry, inventory APIs. |
 | `V6__compliance_and_drift_metrics.sql` | `telemetry_baselines`, `drift_and_bias_alerts`, initial baseline. | `FairnessAndDriftMonitorService`, compliance APIs. |
 
@@ -344,14 +351,15 @@ Generated `target/` classes, JARs, reports, and SBOM files are build outputs and
 
 - **Per-node state:** Caffeine caches, request counters, circuit-breaker state, and live telemetry buckets are local to a JVM. Database refreshes keep nodes updated, but this is not a shared distributed cache.
 - **Database availability:** Policy, MCP-rule, and inventory refreshers retain cached data on refresh errors. The MCP and inventory refreshers log failures; policy cache also exposes a database-reachability flag used in diagnostics.
-- **Auditing:** The queue is bounded and intentionally lossy under saturation. Audit records contain metadata and digests, not stored prompt bodies. The schema includes privacy modes, but the current sink writes metadata fields and does not implement full-content/encrypted-content audit modes.
+- **Auditing:** The queue is bounded; saturation and persistence failures are surfaced to waiting callers, not reported as success. Audit records contain metadata and digests, not stored prompt bodies. The sink writes metadata fields and does not implement full-content/encrypted-content audit modes. In-flight leases recover missing terminal records after process failure, but a response stream may already have emitted bytes before its completion record is attempted.
 - **Policy extensions:** `DefaultGovernanceHooks` provides fallback implementations, while Spring's primary/concrete beans provide the runtime policy, redaction, and durable audit implementations.
-- **Configuration vs behavior:** A declared fallback upstream URL is not used by the current chat routing method. The configured deployment mode is consumed in diagnostics/startup logging, but the code does not select separate gateway/sidecar execution strategies.
+- **Configuration vs behavior:** Chat retries a configured fallback for primary network failures, HTTP 429, and HTTP 5xx; it does not translate provider-specific formats. The configured deployment mode is consumed in diagnostics/startup logging, but the code does not select separate gateway/sidecar execution strategies.
 - **Security/deployment review:** The Kubernetes manifest is illustrative. Guided mode is enabled by the checked-in application default, so server deployments must set it deliberately to `false` and supply an issuer. Verify environment-variable names against Spring binding and review operational endpoints and secret injection before deployment.
-- **Data boundaries:** Chat and MCP proxy requests apply tenant identity/domain and department checks; MCP calls additionally apply per-tool clearance. MCP approval and control-plane APIs use authenticated caller context and endpoint-specific reviewer checks. Verify endpoint-level authorization against deployment requirements; the global security chain requires authentication but does not impose a universal reviewer role on every administrative route.
+- **Data boundaries:** Chat and MCP proxy requests apply tenant identity/domain and department checks; MCP calls additionally apply per-tool clearance. MCP approval, control-plane, audit verification, lifecycle, alert, and support-bundle APIs use authenticated caller context and endpoint-specific reviewer checks; telemetry ingestion uses a dedicated authority.
 - **Serialization boundary:** The repository currently mixes Jackson package namespaces. The app entry point and chat DTO use `com.fasterxml.jackson`, while MCP, licensing, support-bundle, and stream-redaction code import `tools.jackson`. Treat this as a deliberate compatibility area to check when changing dependencies or serialization behavior.
-- **Response redaction limits:** Standard JSON response redaction supports `choices[].message.content` strings and text parts; streaming redaction supports `choices[0].delta.content`. Parsing failures and unsupported provider shapes are logged and passed through for compatibility. These controls are pattern-based, not comprehensive DLP.
-- **Approval lifecycle:** The MCP approval endpoint changes a pending row to `APPROVED` or `REJECTED`; no pending tool-call replay or execution-after-approval path is present in the current controller.
+- **Response redaction limits:** Standard JSON response redaction supports `choices[].message.content` strings and text parts; streaming redaction supports selected `delta` text fields including content and tool arguments. Unsupported response shapes are passed through unchanged; parsing failures are blocked. These controls are pattern-based, not comprehensive DLP.
+- **Approval lifecycle:** An approved MCP action is sent once with an approval ID header. A timeout can leave the result unknown; the gateway does not automatically retry because an external side effect may already have happened.
+- **Licensing:** Feature claims gate MCP, inventory, compliance, and support-bundle APIs. Seat, tenant-count, deployment-mode, and licensed RPM limits are not enforced.
 
 ## 10. Build and runtime lifecycle
 

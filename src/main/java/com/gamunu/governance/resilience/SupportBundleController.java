@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.resilience;
 
 import com.gamunu.governance.audit.HashChainedAuditSink;
 import com.gamunu.governance.config.GamunuProperties;
+import com.gamunu.governance.identity.VerifiedCallerIdentity;
 import com.gamunu.governance.licensing.OfflineLicenseManager;
 import com.gamunu.governance.proxy.AsyncGovernanceEventSink;
 import org.springframework.http.HttpHeaders;
@@ -31,6 +33,7 @@ public class SupportBundleController {
     private final HashChainedAuditSink durableAuditSink;
     private final OfflineLicenseManager licenseManager;
     private final ObjectMapper objectMapper;
+    private final VerifiedCallerIdentity callerIdentity;
 
     public SupportBundleController(
             GamunuProperties props,
@@ -39,7 +42,8 @@ public class SupportBundleController {
             AsyncGovernanceEventSink asyncAuditSink,
             HashChainedAuditSink durableAuditSink,
             OfflineLicenseManager licenseManager,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            VerifiedCallerIdentity callerIdentity
     ) {
         this.props = props;
         this.policyCache = policyCache;
@@ -48,21 +52,33 @@ public class SupportBundleController {
         this.durableAuditSink = durableAuditSink;
         this.licenseManager = licenseManager;
         this.objectMapper = objectMapper;
+        this.callerIdentity = callerIdentity;
     }
 
     @GetMapping(value = "/support-bundle", produces = "application/zip")
     public ResponseEntity<byte[]> generateSanitizedBundle() throws Exception {
+        if (callerIdentity.currentCaller("BROWSER").isEmpty()) {
+            return ResponseEntity.status(401).build();
+        }
+        if (!callerIdentity.hasGovernanceReviewAuthority()) {
+            return ResponseEntity.status(403).build();
+        }
+        if (!licenseManager.isFeatureEnabled("AIRGAPPED_SUPPORT_BUNDLE")) {
+            return ResponseEntity.status(403).build();
+        }
         Map<String, Object> diagnostics = new LinkedHashMap<>();
         diagnostics.put("generatedAt", Instant.now().toString());
         diagnostics.put("deploymentMode", props.deploymentMode());
         diagnostics.put("guidedMode", props.setup().guidedMode());
-        // Mask secrets/API keys before writing to bundle!
-        diagnostics.put("upstreamBaseUrl", props.upstream().baseUrl());
+        diagnostics.put("upstreamConfigured", props.upstream().baseUrl() != null
+                && !props.upstream().baseUrl().isBlank());
         diagnostics.put("upstreamApiKeyConfigured", props.upstream().defaultApiKey() != null && !props.upstream().defaultApiKey().isBlank());
         diagnostics.put("controlPlaneDbHealthy", policyCache.isControlPlaneHealthy());
         diagnostics.put("circuitBreakerState", policyEngine.getUpstreamBreaker().getState().name());
         diagnostics.put("auditDroppedEvents", asyncAuditSink.getDroppedCount());
+        diagnostics.put("auditGapMarkersWrittenThisProcess", durableAuditSink.getAuditGapCount());
         diagnostics.put("auditCheckpointPublicKey", durableAuditSink.getActivePublicKeyBase64());
+        diagnostics.put("auditCheckpointAnchorConfigured", durableAuditSink.hasExternalCheckpointAnchor());
         diagnostics.put("licenseState", licenseManager.getState());
         diagnostics.put("javaVersion", System.getProperty("java.version"));
         diagnostics.put("availableProcessors", Runtime.getRuntime().availableProcessors());

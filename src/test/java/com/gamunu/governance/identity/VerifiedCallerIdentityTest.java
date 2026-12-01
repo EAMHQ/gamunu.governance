@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.identity;
 
 import org.junit.jupiter.api.AfterEach;

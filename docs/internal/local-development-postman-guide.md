@@ -64,10 +64,11 @@ docker compose down
 
 `docker compose down` preserves the database volume.
 
-### Optional upstream provider configuration
+### Required upstream key configuration
 
-Set credentials in the same PowerShell window used to start Maven; do not
-commit them or paste them into this document:
+The app requires a non-empty provider key at startup. Set credentials in the
+same PowerShell window used to start Maven; do not commit them or paste them
+into this document:
 
 ```powershell
 $env:GAMUNU_UPSTREAM_BASE_URL = "https://api.openai.com"
@@ -76,12 +77,11 @@ $env:GAMUNU_UPSTREAM_API_KEY = "<your-development-provider-key>"
 ```
 
 The gateway sends chat requests to
-`<GAMUNU_UPSTREAM_BASE_URL>/v1/chat/completions`. If `GAMUNU_UPSTREAM_API_KEY`
-is set, it is used as the upstream Bearer credential. Otherwise the incoming
-Authorization header is forwarded. The default configuration has no provider
-key, so a valid local token alone does not make live chat succeed. Configure a
-real provider key before live testing; do not rely on the local development
-JWT as an upstream provider credential.
+`<GAMUNU_UPSTREAM_BASE_URL>/v1/chat/completions` using the configured provider
+key. It never forwards the caller's Authorization header. The example
+placeholder satisfies only the non-empty startup check; replace it with a
+valid provider key before live chat testing. A valid local token alone does
+not make live chat succeed.
 
 ## 3. Postman setup and authentication
 
@@ -328,9 +328,10 @@ similar to:
 }
 ```
 
-The approval is persisted; this endpoint does not execute the refund. The
-decision endpoint below records an approval/rejection but also does not replay
-or execute the original tool call.
+The approval is persisted; the tool has not run yet. A reviewer can approve or
+reject it through the decision endpoint below. An approval sends the stored,
+sanitized arguments to the configured MCP server once. If the result is
+`EXECUTION_UNKNOWN`, verify the server state before any manual retry.
 
 Other MCP behavior:
 
@@ -526,7 +527,8 @@ MCP server.
 }
 ```
 
-- `state`: `ACTIVE`, `THROTTLED`, `REROUTE`, or `KILLED`.
+- `state`: `ACTIVE`, `THROTTLED`, `REROUTE`, or `KILLED`. `THROTTLED` does
+  not lower the configured RPM limit.
 - For `REROUTE`, also provide `"rerouteModel": "gpt-4o-mini"`.
 - Ordinary local token: expected 403.
 - Success: HTTP 200 with `status: "UPDATED"`, tenant/policy names,

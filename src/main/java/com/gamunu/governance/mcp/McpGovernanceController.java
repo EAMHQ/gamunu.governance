@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package com.gamunu.governance.mcp;
 
 import com.gamunu.governance.config.GamunuProperties;
@@ -5,9 +6,11 @@ import com.gamunu.governance.config.GamunuProperties.McpServerConfig;
 import com.gamunu.governance.identity.HardTenantAndAbacGuard;
 import com.gamunu.governance.identity.VerifiedCallerIdentity;
 import com.gamunu.governance.identity.VerifiedCallerIdentity.CallerClaims;
+import com.gamunu.governance.licensing.OfflineLicenseManager;
 import com.gamunu.governance.proxy.spi.GovernanceContracts.PolicyDecision;
 import com.gamunu.governance.mcp.McpAgentGuardrailService.ToolCallVerdict;
 import com.gamunu.governance.proxy.spi.GovernanceContracts.GovernanceContext;
+import com.gamunu.governance.proxy.AsyncGovernanceEventSink.AuditPersistenceException;
 import com.gamunu.governance.resilience.TenantPolicyCache;
 import com.gamunu.governance.resilience.TenantPolicyCache.TenantProfile;
 import com.gamunu.governance.proxy.spi.GovernanceContracts.GovernanceEventSink;
@@ -46,6 +49,7 @@ public class McpGovernanceController {
     private final HttpClient httpClient;
     private final TenantPolicyCache policyCache;
     private final HardTenantAndAbacGuard abacGuard;
+    private final OfflineLicenseManager licenseManager;
 
     public McpGovernanceController(
             GamunuProperties props,
@@ -55,7 +59,8 @@ public class McpGovernanceController {
             JdbcTemplate jdbcTemplate,
             ObjectMapper objectMapper,
             TenantPolicyCache policyCache,
-            HardTenantAndAbacGuard abacGuard
+            HardTenantAndAbacGuard abacGuard,
+            OfflineLicenseManager licenseManager
     ) {
         this.props = props;
         this.callerIdentity = callerIdentity;
@@ -65,10 +70,16 @@ public class McpGovernanceController {
         this.objectMapper = objectMapper;
         this.policyCache = policyCache;
         this.abacGuard = abacGuard;
+        this.licenseManager = licenseManager;
         int connectTimeoutMs = props.mcp() != null ? props.mcp().connectTimeoutMs() : 3_000;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofMillis(connectTimeoutMs))
                 .build();
+    }
+
+    private boolean mcpEntitlementEnabled() {
+        return licenseManager.isFeatureEnabled("MCP_AGENT_CONTROL")
+                || licenseManager.isFeatureEnabled("MCP_GOVERNANCE");
     }
 
     /**
@@ -90,6 +101,10 @@ public class McpGovernanceController {
             return ResponseEntity.status(401).body(jsonRpcError(null, -32001, "Valid OIDC Bearer token required."));
         }
         CallerClaims caller = callerOpt.get();
+        if (!mcpEntitlementEnabled()) {
+            return ResponseEntity.status(403).body(jsonRpcError(
+                    null, -32004, "The active license does not include MCP agent governance."));
+        }
 
         ResponseEntity<?> tenantAccessFailure = validateTenantAccess(caller);
         if (tenantAccessFailure != null) {
@@ -137,6 +152,8 @@ public class McpGovernanceController {
 
             return switch (verdict) {
                 case ToolCallVerdict.Permitted ok -> {
+                    auditSink.recordCompletion(ctx, 202, elapsedMs(start),
+                            "MCP_TOOL_CALL_AUTHORIZED:" + toolName);
                     yield forwardPermittedToolCall(rpc, params, ok, mcpServer, ctx, start, rpcId, toolName);
                 }
                 case ToolCallVerdict.PendingHumanApproval pending -> {
@@ -185,6 +202,12 @@ public class McpGovernanceController {
      * Human-in-the-Loop (HITL) Supervisor Approval Endpoint
      */
     public record ApprovalDecisionRequest(String decision) {} // "APPROVED" or "REJECTED"
+    record PendingApproval(
+            String traceId,
+            String mcpServerName,
+            String toolName,
+            String argumentsJson
+    ) {}
 
     @PostMapping("/api/v1/mcp/approvals/{approvalId}/decision")
     public ResponseEntity<?> decideAgentAction(
@@ -199,6 +222,10 @@ public class McpGovernanceController {
             return ResponseEntity.status(403).body(Map.of("error", "Governance reviewer authority is required"));
         }
         CallerClaims reviewer = reviewerOpt.get();
+        if (!mcpEntitlementEnabled()) {
+            return ResponseEntity.status(403).body(Map.of(
+                    "error", "The active license does not include MCP agent governance"));
+        }
 
         String normalized = req != null && req.decision() != null
                 ? req.decision().trim().toUpperCase(Locale.ROOT)
@@ -213,23 +240,136 @@ public class McpGovernanceController {
             return ResponseEntity.badRequest().body(Map.of("error", "Invalid approval ID"));
         }
 
+        List<PendingApproval> pending = jdbcTemplate.query("""
+                SELECT trace_id, mcp_server_name, tool_name, arguments_json
+                FROM agent_action_approvals
+                WHERE approval_id = ? AND tenant_id = ? AND status = 'PENDING'
+                """,
+                (rs, rowNum) -> new PendingApproval(
+                        rs.getString("trace_id"),
+                        rs.getString("mcp_server_name"),
+                        rs.getString("tool_name"),
+                        rs.getString("arguments_json")),
+                approvalUuid, reviewer.tenantId());
+        if (pending.isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+        PendingApproval action = pending.getFirst();
+        GovernanceContext auditContext = new GovernanceContext(
+                action.traceId(),
+                reviewer.tenantId(),
+                reviewer.subject(),
+                "mcp:" + action.mcpServerName() + ":" + action.toolName(),
+                false,
+                Map.of("approvalId", approvalId, "reviewedBy", reviewer.subject()));
+        boolean approved = "APPROVED".equals(normalized);
+        try {
+            auditSink.recordCompletion(
+                    auditContext,
+                    approved ? 202 : 403,
+                    0,
+                    approved
+                            ? "MCP_TOOL_CALL_AUTHORIZED:" + action.toolName() + ":approval"
+                            : "MCP_HITL_REJECTED:" + action.toolName());
+        } catch (AuditPersistenceException ex) {
+            return ResponseEntity.status(503)
+                    .header("Retry-After", "1")
+                    .body(Map.of("error", "Audit persistence is unavailable; the approval decision was not applied"));
+        }
+
+        String nextStatus = approved ? "EXECUTING" : "REJECTED";
         int updated = jdbcTemplate.update("""
                 UPDATE agent_action_approvals
                 SET status = ?, reviewed_by_subject = ?, reviewed_at = NOW()
                 WHERE approval_id = ? AND tenant_id = ? AND status = 'PENDING'
                 """,
-                normalized, reviewer.subject(), approvalUuid, reviewer.tenantId()
-        );
+                nextStatus, reviewer.subject(), approvalUuid, reviewer.tenantId());
 
         if (updated == 0) {
-            return ResponseEntity.notFound().build();
+            if (approved) {
+                auditSink.recordCompletion(auditContext, 409, 0, "MCP_APPROVAL_CLAIM_LOST");
+            }
+            return ResponseEntity.status(409).body(Map.of("error", "Approval is no longer pending"));
         }
 
-        return ResponseEntity.ok(Map.of(
-                "approvalId", approvalId,
-                "status", normalized,
-                "reviewedBy", reviewer.email()
-        ));
+        if (!approved) {
+            return ResponseEntity.ok(Map.of(
+                    "approvalId", approvalId,
+                    "status", "REJECTED",
+                    "reviewedBy", reviewer.email()));
+        }
+
+        try {
+            ObjectNode rpc = objectMapper.createObjectNode();
+            rpc.put("jsonrpc", "2.0");
+            rpc.put("id", approvalId);
+            rpc.put("method", "tools/call");
+            ObjectNode params = rpc.putObject("params");
+            params.put("name", action.toolName());
+            JsonNode arguments = objectMapper.readTree(action.argumentsJson());
+            if (!arguments.isObject()) {
+                throw new IllegalArgumentException("Stored approval arguments are not a JSON object");
+            }
+            params.set("arguments", arguments);
+            HttpResponse<String> upstream = sendToMcpServer(
+                    action.mcpServerName(), objectMapper.writeValueAsString(rpc),
+                    action.traceId(), approvalId);
+            String completionOutcome = upstream.statusCode() >= 200 && upstream.statusCode() < 300
+                    ? "MCP_APPROVAL_EXECUTED:" + action.toolName()
+                    : "MCP_APPROVAL_UPSTREAM_ERROR:" + action.toolName();
+            jdbcTemplate.update("""
+                    UPDATE agent_action_approvals
+                    SET status = ?
+                    WHERE approval_id = ? AND tenant_id = ? AND status = 'EXECUTING'
+                    """,
+                    upstream.statusCode() >= 200 && upstream.statusCode() < 300
+                            ? "EXECUTED" : "EXECUTION_FAILED",
+                    approvalUuid, reviewer.tenantId());
+            auditSink.recordCompletion(
+                    auditContext, upstream.statusCode(), 0, completionOutcome);
+            return jsonResponse(upstream.statusCode(), upstream.body());
+        } catch (IOException | InterruptedException | IllegalArgumentException ex) {
+            if (ex instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            jdbcTemplate.update("""
+                    UPDATE agent_action_approvals
+                    SET status = 'EXECUTION_UNKNOWN'
+                    WHERE approval_id = ? AND tenant_id = ? AND status = 'EXECUTING'
+                    """, approvalUuid, reviewer.tenantId());
+            try {
+                auditSink.recordCompletion(auditContext, 502, 0, "MCP_APPROVAL_EXECUTION_UNKNOWN");
+            } catch (AuditPersistenceException auditFailure) {
+                ex.addSuppressed(auditFailure);
+            }
+            log.error("Approved MCP action outcome is unknown for approvalId={}", approvalId, ex);
+            return ResponseEntity.status(502).body(Map.of(
+                    "approvalId", approvalId,
+                    "status", "EXECUTION_UNKNOWN",
+                    "message", "The MCP server may have received the action. Do not retry it automatically."));
+        } catch (AuditPersistenceException ex) {
+            jdbcTemplate.update("""
+                    UPDATE agent_action_approvals
+                    SET status = 'EXECUTION_UNKNOWN'
+                    WHERE approval_id = ? AND tenant_id = ? AND status IN ('EXECUTING', 'EXECUTED', 'EXECUTION_FAILED')
+                    """, approvalUuid, reviewer.tenantId());
+            return ResponseEntity.status(503).body(Map.of(
+                    "approvalId", approvalId,
+                    "status", "EXECUTION_UNKNOWN",
+                    "message", "The action may have executed, but durable audit confirmation failed."));
+        } catch (RuntimeException ex) {
+            jdbcTemplate.update("""
+                    UPDATE agent_action_approvals
+                    SET status = 'EXECUTION_UNKNOWN'
+                    WHERE approval_id = ? AND tenant_id = ? AND status IN ('EXECUTING', 'EXECUTED', 'EXECUTION_FAILED')
+                    """, approvalUuid, reviewer.tenantId());
+            log.error("Could not persist final MCP approval state for approvalId={}", approvalId, ex);
+            return ResponseEntity.status(503).body(Map.of(
+                    "approvalId", approvalId,
+                    "status", "EXECUTION_UNKNOWN",
+                    "message", "The action may have executed; check the MCP server before taking further action."));
+        }
+
     }
 
     private ResponseEntity<?> proxyToolsList(
@@ -309,6 +449,15 @@ public class McpGovernanceController {
 
     private HttpResponse<String> sendToMcpServer(String serverName, String requestBody, String traceId)
             throws IOException, InterruptedException {
+        return sendToMcpServer(serverName, requestBody, traceId, null);
+    }
+
+    private HttpResponse<String> sendToMcpServer(
+            String serverName,
+            String requestBody,
+            String traceId,
+            String approvalId
+    ) throws IOException, InterruptedException {
         McpServerConfig server = configuredMcpServer(serverName);
         URI endpoint = URI.create(server.url());
         validateMcpEndpoint(endpoint);
@@ -321,6 +470,9 @@ public class McpGovernanceController {
                 .header("Accept", MediaType.APPLICATION_JSON_VALUE)
                 .header("X-Gamunu-Trace-Id", traceId)
                 .POST(HttpRequest.BodyPublishers.ofString(requestBody, StandardCharsets.UTF_8));
+        if (approvalId != null) {
+            request.header("X-Gamunu-Approval-Id", approvalId);
+        }
         if (server.bearerToken() != null && !server.bearerToken().isBlank()) {
             request.header("Authorization", "Bearer " + server.bearerToken());
         }
