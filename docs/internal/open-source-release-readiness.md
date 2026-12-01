@@ -14,10 +14,13 @@ owner actions that cannot be completed from the working tree.
 - The CycloneDX Maven SBOM was generated. It describes the Maven dependency
   graph; it is not an inventory of every operating-system package in the
   container base image.
+- Dependabot is configured to check Maven dependencies, GitHub Actions, and
+  Docker base images weekly. Sponsorship destinations are intentionally not
+  configured until the owner approves verified payment details.
 - `docker build --tag gamunu-gateway:oss-readiness .` completed. Inspection
   confirmed runtime user `10001:10001` and the presence of `LICENSE`, `NOTICE`,
   and `THIRD_PARTY_LICENSES.md` in `/app/licenses/`.
-- All nine GitHub YAML files parsed without duplicate keys. All 20 workflow
+- All ten GitHub YAML files parsed without duplicate keys. All 20 workflow
   action references use full commit SHAs.
 - Local Markdown links were checked and no missing relative targets were
   found.
@@ -57,7 +60,8 @@ owner actions that cannot be completed from the working tree.
    repository secrets only after those are approved.
 4. Enable private vulnerability reporting and configure the `main` branch
    ruleset. Require the CI, DCO, dependency, secret-scan, and CodeQL checks
-   that are available for the selected repository visibility; disable
+   that are available for the selected repository visibility; retain or
+   create the `bug` and `enhancement` labels used by the issue forms; disable
    automatic merging.
 5. Review the selected EPL-2.0 dependency alternatives in
    `src/license/override-THIRD-PARTY.properties` and ratify the open-source
