@@ -12,7 +12,7 @@ owner actions.
   dependency license gate passed and generated `THIRD_PARTY_LICENSES.md` with
   111 dependency entries.
 - After the first GitHub Actions run, the Maven wrapper executable bit was
-  corrected, embedded Tomcat was upgraded to 11.0.30, and the runtime Alpine
+  corrected, embedded Tomcat was upgraded to 11.0.29, and the runtime Alpine
   packages were upgraded during the image build. The local verification run
   passed all 73 tests and regenerated the third-party license inventory.
 - Scorecard's private-repository permissions were expanded. Since GitHub
@@ -37,9 +37,10 @@ owner actions.
   run `46585284186` was denied commit-history access, and CodeQL analysis
   completed but its upload was rejected because Advanced Security is not
   enabled. The first remediation CI run passed the Maven tests and mocked
-  provider test but found a newly reported Tomcat CVE affecting 11.0.29;
-  Grype lists 11.0.30 as fixed. The follow-up version change has not yet been
-  verified by a subsequent Actions run.
+  provider test but found CVE-2026-133325 in Tomcat 11.0.29. Grype lists
+  11.0.30 as fixed, but that stable artifact was not available from Maven
+  Central when checked on 2026-12-01; do not claim the container scan is
+  clean until a released fixed version is available and verified.
 - No production credential, live-provider test, or pull request was used.
 
 ## Not verified
