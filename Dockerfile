@@ -2,7 +2,7 @@
 # ==============================================================================
 # Stage 1: Build JAR & CycloneDX SBOM
 # ==============================================================================
-FROM eclipse-temurin:21-jdk-alpine AS builder
+FROM eclipse-temurin:25-jdk-alpine AS builder
 WORKDIR /workspace
 
 # Install Maven for deterministic container builds
@@ -20,7 +20,7 @@ RUN mvn clean package -DskipTests -B
 # ==============================================================================
 # Stage 2: Hardened Rootless Production Runtime (JRE 21 Only)
 # ==============================================================================
-FROM eclipse-temurin:21-jre-alpine AS runtime
+FROM eclipse-temurin:25-jre-alpine AS runtime
 
 # Apply Alpine security updates, then install curl solely for healthchecks.
 RUN apk upgrade --no-cache && apk add --no-cache curl
