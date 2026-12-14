@@ -2,7 +2,7 @@
 # ==============================================================================
 # Stage 1: Build JAR & CycloneDX SBOM
 # ==============================================================================
-FROM eclipse-temurin:21-jdk-alpine AS builder
+FROM eclipse-temurin:21-jdk-alpine@sha256:c07bb82e004a166b5d3d63b84ad70e2e822f228505e2e0c0b8dfdc2890d22f13 AS builder
 WORKDIR /workspace
 
 # Install Maven for deterministic container builds
@@ -20,10 +20,10 @@ RUN mvn clean package -DskipTests -B
 # ==============================================================================
 # Stage 2: Hardened Rootless Production Runtime (JRE 21 Only)
 # ==============================================================================
-FROM eclipse-temurin:21-jre-alpine AS runtime
+FROM eclipse-temurin:21-jre-alpine@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70 AS runtime
 
-# Install curl solely for container healthchecks, then clear package cache
-RUN apk add --no-cache curl && rm -rf /var/cache/apk/*
+# Apply Alpine security updates, then install curl solely for healthchecks.
+RUN apk upgrade --no-cache && apk add --no-cache curl
 
 # Create dedicated non-root system user & group (UID 10001)
 RUN addgroup -g 10001 -S gamunu && \

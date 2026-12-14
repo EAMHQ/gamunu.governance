@@ -42,3 +42,14 @@ jobs:
 
       - name: Upload CodeQL results
         uses: github/codeql-action/analyze@3c3833e0f8c1c83d449a7478aa59c036a9165498 # v3.29.11
+        with:
+          output: codeql-results
+          upload: never
+
+      - name: Save CodeQL SARIF for download
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: codeql-sarif-${{ github.run_id }}
+          path: codeql-results/
+          if-no-files-found: error
+          retention-days: 14
